@@ -6,21 +6,68 @@ class Plugin extends AppPlugin {
         this.keys = '';
         this.register = null;
         this.lastEdit = '';
+        // Thymer rewrites the caret's inline geometry on every paint.
+        this.ui.injectCSS(`
+            .editor-panel.focused-component .listview-focus .listview-caret-self:not(.caret-inactive) {
+                border: none;
+                border-radius: 0;
+                box-shadow: none;
+                background: currentColor;
+                mix-blend-mode: difference;
+                animation: none;
+                &[data-doom-cursor="bar"] {
+                    width: 2px !important;
+                    mix-blend-mode: normal;
+                }
+                &[data-doom-cursor^="hollow"] {
+                    background: transparent;
+                    box-shadow: inset 0 0 0 2px currentColor;
+                    mix-blend-mode: normal;
+                }
+                &[data-doom-cursor="hollow-end"] {
+                    width: attr(data-doom-width px) !important;
+                    translate: attr(data-doom-x px) attr(data-doom-y px);
+                }
+            }
+        `);
         this.status = this.ui.addStatusBarItem({
-            label: this.state.mode, tooltip: 'Toggle Evil editing (Ctrl+Alt+E)', onClick: () => this.toggle(),
+            label: this.state.mode, tooltip: 'Toggle Evil editing (Ctrl+Z)', onClick: () => this.toggle(),
         });
         this.ui.addCommandPaletteCommand({
             label: 'Toggle Evil editing', icon: 'ti-keyboard', onSelected: () => this.toggle(),
+        });
+        this.guide = new PrefixDisplay(this.status);
+        this.layoutHistory = { undo: [], redo: [] };
+        this.activePanel = this.ui.getActivePanel()?.getId();
+        this.focusHandler = this.events.on('panel.focused', ({ panel }) => {
+            const next = panel.getId();
+            if (next !== this.activePanel) {
+                this.reset();
+                this.previousPanel = this.activePanel;
+                this.activePanel = next;
+            }
+        });
+        this.navigationHandler = this.events.on('panel.navigated', ({ panel }) => {
+            if (panel.getId() === this.activePanel) this.reset();
         });
         const listen = (type, fn) => window.addEventListener(type, fn, {
             capture: true, signal: this.listeners.signal,
         });
         listen('keydown', e => this.keydown(e));
         listen('beforeinput', e => {
-            if (e.inputType === 'insertText' && !e.isComposing && this.commandMode &&
+            if (e.inputType === 'insertText' && !e.isComposing && (this.commandMode || this.jump) &&
                 NoteEditor.focusedView(this, e)) this.consume(e);
         });
-        listen('pointerdown', () => this.cancelPending());
+        listen('pointerdown', event => {
+            if (!this.guide.root?.contains(event.target)) this.cancelPending();
+        });
+        listen('scroll', event => {
+            if (event.target === this.view?.$scroll_container) this.jump?.close();
+        });
+        listen('resize', () => {
+            this.jump?.close();
+            this.guide.hide();
+        });
         listen('compositionstart', () => this.cancelPending());
         listen('blur', e => {
             if (e.target === window || e.target.id === 'virtualinput-wrapper') this.reset();
@@ -29,6 +76,9 @@ class Plugin extends AppPlugin {
 
     onUnload() {
         this.listeners?.abort();
+        this.cancelInput();
+        if (this.focusHandler) this.events.off(this.focusHandler);
+        if (this.navigationHandler) this.events.off(this.navigationHandler);
         this.register = null;
     }
 
@@ -40,23 +90,43 @@ class Plugin extends AppPlugin {
 
     reset() {
         const mode = this.state.mode === 'MARK' ? this.state.returnTo : this.state.mode;
-        this.setMode(mode === 'EMACS' ? 'EMACS' : 'NORMAL');
         this.view = null;
+        this.setMode(mode === 'EMACS' ? 'EMACS' : 'NORMAL');
     }
 
     toggle() {
-        this.setMode(this.state.mode === 'EMACS' ? 'NORMAL' : 'EMACS');
+        const mode = this.state.mode === 'MARK' ? this.state.returnTo : this.state.mode;
+        this.setMode(mode === 'EMACS' ? 'NORMAL' : 'EMACS');
     }
 
     setMode(mode, selection) {
         this.state = { mode, ...selection };
-        this.j = null;
+        this.clearCursor();
+        if (mode === 'INSERT' || mode === 'VISUAL' || mode === 'LINE' || mode === 'MARK') {
+            this.cursor = this.view?.selection?._caret?.$caret;
+            if (this.cursor) this.cursor.dataset.doomCursor = mode === 'INSERT' ? 'bar' : 'hollow';
+        }
+        this.takeLead();
+        this.jump?.close();
         this.pending('');
+    }
+
+    clearCursor() {
+        if (!this.cursor) return;
+        const data = this.cursor.dataset;
+        delete data.doomCursor;
+        delete data.doomWidth;
+        delete data.doomX;
+        delete data.doomY;
+        this.cursor = null;
     }
 
     pending(keys) {
         this.keys = keys;
-        const label = keys ? `${this.state.mode} ${keys.replace(/^ /, 'SPC ')}` : this.state.mode;
+        const mode = this.state.mode === 'MARK' ? this.state.returnTo : this.state.mode;
+        if (!keys) this.guide.hide();
+        else if (!this.jump) this.guide.update(keys, orgMaps[mode === 'LINE' ? 'VISUAL' : mode], this.view);
+        const label = keys ? `${this.state.mode} ${keys}` : this.state.mode;
         if (this.label !== label) this.status.setLabel(this.label = label);
     }
 
@@ -85,10 +155,11 @@ class Plugin extends AppPlugin {
             const key = (e.ctrlKey ? 'C-' : '') + (e.altKey ? 'M-' : '') +
                 (e.shiftKey && (e.key.length > 1 || e.ctrlKey || e.altKey) ? 'S-' : '') +
                 (e.ctrlKey || e.altKey ? e.key.toLowerCase() : e.key);
-            if (this.handle(view, key, e)) this.consume(e);
+            if (this.dispatch(view, key, e)) this.consume(e);
         } catch (error) {
             // A changed host contract must not leave a partly working command mode active.
             this.listeners.abort();
+            this.cancelInput();
             this.consume(e);
             this.status.setLabel('Editing disabled');
             console.error('Doom Editing:', error.message);
@@ -97,22 +168,177 @@ class Plugin extends AppPlugin {
         }
     }
 
+    cancelInput() {
+        this.clearCursor();
+        this.takeLead();
+        this.jump?.close();
+        this.guide?.hide();
+    }
+
+    takeLead() {
+        const lead = this.lead;
+        if (lead?.timer) clearTimeout(lead.timer);
+        this.lead = null;
+        return lead;
+    }
+
+    releaseEdit(lead) {
+        const { ed } = lead;
+        if (!ed.focused() || this.state.mode !== lead.mode || this.keys ||
+            ed.view.selection.Y()?.list_item !== ed.item || ed.view.selection.Y().W() !== ed.col ||
+            !ed.view.selection.nr() || ed.view.Ze()?.dropdown || ed.item.ki() !== ed.length) return;
+        this.normal(ed, lead.key);
+    }
+
+    dispatch(view, key, event) {
+        if (this.jump) {
+            this.jump.input(key, event.repeat);
+            return true;
+        }
+        if (this.guide.root && (key === 'PageDown' || key === 'PageUp')) {
+            this.guide.root.scrollTop += this.guide.root.clientHeight * (key === 'PageUp' ? -1 : 1);
+            return true;
+        }
+        const lead = this.takeLead();
+        if (lead) {
+            const elapsed = event.timeStamp - lead.time;
+            const escape = lead.mode === 'INSERT' && lead.key === 'j' && key === 'j';
+            const command = escape ? 'evil-escape' : chordKeys.get(lead.key + key);
+            const delay = escape ? 150 : lead.key === key ? 200 : 100;
+            if (command && !event.repeat && elapsed >= 0 && elapsed <= delay && lead.ed.view === view &&
+                this.completeChord(lead, event, command)) return true;
+            if (lead.timer && key !== 'Escape' && key !== 'C-g') this.releaseEdit(lead);
+            // Two fast identical motions form a pair of their own. Don't reuse
+            // the second j of jj as the start of jk when reversing direction.
+            if (this.commandMode && !command && lead.key === key && elapsed <= delay) {
+                return this.handle(view, key, event);
+            }
+        }
+        if (event.repeat || this.keys || this.state.mode === 'MARK' || !chordStarts.has(key)) {
+            return this.handle(view, key, event);
+        }
+        const ed = NoteEditor.atCaret(view, event);
+        const mode = this.state.mode;
+        if (!ed || (!this.commandMode && !ed.collapsed)) return this.handle(view, key, event);
+        const first = { key, time: event.timeStamp, ed, mode, head: this.state.head };
+        // Paste and delete cannot be speculatively executed. Other first keys
+        // move immediately or type normally, even if the user changes focus.
+        if ((mode === 'NORMAL' && (key === 'p' || key === 'D')) || (first.head && key === 'd')) {
+            this.lead = first;
+            first.timer = setTimeout(() => {
+                if (this.lead === first) this.releaseEdit(this.takeLead());
+            }, key === 'd' ? 100 : 200);
+            return true;
+        }
+        const handled = this.handle(view, key, event);
+        if (this.state.mode === mode && this.view === view && !this.jump &&
+            (this.commandMode || !handled)) this.lead = first;
+        return handled;
+    }
+
+    completeChord(lead, event, command) {
+        const { view, item, col } = lead.ed;
+        if (!NoteEditor.writable(item)) return false;
+        if (lead.mode === 'INSERT' || lead.mode === 'EMACS') {
+            const ed = NoteEditor.atCaret(view, event);
+            if (!ed?.collapsed || item !== ed.item || ed.col !== col + 1 ||
+                !ed.eraseChordKey(col, lead.key, command === 'evil-escape')) return false;
+        } else if (lead.head) {
+            this.state.head = lead.head;
+            lead.ed.visual(this.state);
+        } else if (!lead.timer) {
+            lead.ed.goto(col);
+        }
+        this.pending('');
+        if (command === 'evil-escape') this.setMode('NORMAL');
+        else if (command === 'prefix') this.pending(',,');
+        else {
+            const ed = NoteEditor.atCaret(view, event);
+            if (ed) this.command(ed, command);
+        }
+        return true;
+    }
+
+    async otherBuffer() {
+        const current = this.ui.getActivePanel();
+        const panels = this.ui.getPanels().filter(p => !p.isSidebar());
+        const index = panels.findIndex(p => p.getId() === current?.getId());
+        if (index < 0) return;
+        let target = panels[(index + 1) % panels.length];
+        if (panels.length === 1) {
+            target = await this.ui.createPanel({ afterPanel: current });
+            if (!target || this.listeners.signal.aborted) return;
+            target.navigateTo(current.getNavigation());
+        }
+        this.ui.setActivePanel(target);
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', ctrlKey: true, shiftKey: true, cancelable: true }));
+    }
+
+    swap(ed, target) {
+        const active = this.ui.getActivePanel();
+        if (!active || active.getId() === target.getId()) return;
+        this.layout(ed, { type: 'swap', left: active.getId(), right: target.getId() });
+    }
+
+    // Reapply reversible layout operations, not old document snapshots. A
+    // panel created or closed since the action invalidates its history.
+    layout(ed, operation) {
+        const panels = this.ui.getPanels().filter(p => !p.isSidebar());
+        const ids = panels.map(p => p.getId()).join(':');
+        const history = this.layoutHistory;
+        if (ids !== history.ids) {
+            history.ids = ids;
+            history.undo.length = history.redo.length = 0;
+        }
+        const undo = operation === 'undo', redo = operation === 'redo';
+        const action = undo ? history.undo.pop() : redo ? history.redo.pop() : operation;
+        if (!action) return;
+        let inverse = action;
+        if (action.type === 'swap') {
+            const left = panels.find(p => p.getId() === action.left);
+            const right = panels.find(p => p.getId() === action.right);
+            const a = left.getNavigation(), b = right.getNavigation();
+            left.navigateTo(b);
+            right.navigateTo(a);
+        } else if (action.type === 'balance') {
+            const grid = ed.panelGrid();
+            if (!grid || panels.length < 2) return;
+            inverse = { type: 'balance', widths: grid.getPanelGridWidths() };
+            if (action.widths) grid.setGridTemplateColumnsWidths(action.widths);
+            else grid.resetWidths();
+            grid.autoSaveLayoutSession();
+        } else if (action.type === 'focus') {
+            ed.view.editorPanel._().toggleFocusMode();
+        }
+        if (!undo && !redo) history.redo.length = 0;
+        const stack = undo ? history.redo : history.undo;
+        stack.push(inverse);
+        if (stack.length > 32) stack.shift();
+    }
+
     handle(view, key, e) {
         const { mode } = this.state;
         const insert = mode === 'INSERT' || mode === 'EMACS';
-        const j = this.j;
-        this.j = null;
-        if (key === 'C-M-e') {
+        if (key === 'C-z') {
             if (!e.repeat) this.toggle();
             return true;
         }
-        const ed = NoteEditor.atCaret(view, e);
+        // A reference owns its row, not the text displayed from its source.
+        // Keep line operators and undo/redo usable when deletion lands on one.
+        const sequence = !this.keys && key === '.' ? this.lastEdit : this.keys + key;
+        const allowReference = mode === 'NORMAL' && (sequence === 'u' || sequence === 'C-r' ||
+            /^(?:[1-9]\d*)?(?:([dy])(?:[1-9]\d*)?\1?)?$/.test(sequence));
+        const ed = NoteEditor.atCaret(view, e, allowReference);
+        if (this.keys && (key === 'C-g' || key === 'Escape' || key === 'C-[')) {
+            this.pending('');
+            return true;
+        }
         if (key === 'Escape' || key === 'C-[' || key === 'C-g') {
             if (mode === 'EMACS' && key === 'Escape' && !this.keys) return false;
             if (ed && !ed.collapsed) ed.collapse();
             else if (ed && mode === 'INSERT' && key !== 'C-g') ed.goto(ed.col - 1);
             const base = mode === 'MARK' ? this.state.returnTo : mode;
-            this.setMode(base === 'EMACS' ? 'EMACS' : key === 'C-g' && base === 'INSERT' ? 'INSERT' : 'NORMAL');
+            this.setMode(base === 'EMACS' ? 'EMACS' : mode === 'MARK' ? base : 'NORMAL');
             return true;
         }
         if (!ed) {
@@ -126,28 +352,41 @@ class Plugin extends AppPlugin {
             if (key === 'j' || key === 'k') NoteEditor.vertical(view, e, key);
             return true;
         }
-        if (this.keys === 'C-x' || this.keys === 'C-c') {
-            const chord = this.keys + ' ' + key;
-            this.pending('');
-            switch (chord) {
-                case 'C-x C-k': case 'C-c C-k':
-                    this.edit(ed, 'd');
-                    if (mode === 'MARK') this.setMode(this.state.returnTo);
-                    break;
-                case 'C-x h': ed.action('nav.selectAll'); break;
-                case 'C-x u': ed.shortcut('z', { ctrlKey: true }); break;
-                case 'C-x C-f': ed.shortcut('P', { ctrlKey: true, shiftKey: true }); break;
-                case 'C-x C-s': ed.action('editor.save'); break;
-                case 'C-x o': ed.shortcut('Tab', { ctrlKey: true }); break;
-                case 'C-c d': ed.action('editor.duplicateLine'); break;
-                case 'C-c t': ed.shortcut('I', { altKey: true, shiftKey: true }); break;
-                default: return !insert;
+        const base = mode === 'MARK' ? this.state.returnTo : mode;
+        const map = orgMaps[base === 'LINE' ? 'VISUAL' : base];
+        const token = emacsKey(key);
+        const seq = this.keys ? `${this.keys} ${token}` : token;
+        if (this.keys === 'M-o') {
+            if (!ed.outline(key)) this.pending('');
+            return true;
+        }
+        if (this.keys.startsWith('Embrace')) return this.embrace(ed, key);
+        if (/^[sS].?$/.test(this.keys) && key.length === 1) {
+            if (this.keys.length === 1) this.pending(this.keys + key);
+            else {
+                this.snipe = { text: this.keys.slice(1) + key, reverse: this.keys[0] === 'S' };
+                this.pending('');
+                ed.find(this.snipe.text, this.snipe.reverse);
             }
             return true;
         }
-        if (key === 'C-x' || key === 'C-c') {
-            this.pending(key);
-            return key === 'C-x' || ed.collapsed;
+        // Org shifts and multiedit have no safe single-caret equivalent. In
+        // particular, do not fall through to kill-line, kill-word or scheduling.
+        if (!this.keys && ((mode !== 'EMACS' && /^C-S-[hjkl]$/.test(key)) ||
+            (this.commandMode && key === 'M-d'))) return true;
+        if (map.has(seq)) {
+            const command = map.get(seq);
+            if (!command) {
+                this.pending(seq);
+                return seq !== 'C-c' || ed.collapsed;
+            }
+            this.pending('');
+            if (!e.repeat || !once.has(command)) this.command(ed, command);
+            return true;
+        }
+        if (this.keys && map.has(this.keys) && !['g', 'z'].includes(this.keys)) {
+            this.pending('');
+            return true;
         }
         if (key === 'C- ') {
             if (!ed.collapsed) ed.collapse();
@@ -159,8 +398,14 @@ class Plugin extends AppPlugin {
             ed.buffer(key === 'M-S->', null, mode === 'MARK');
             return true;
         }
-        if (key === 'M-S-o') {
-            ed.shortcut('Tab', { ctrlKey: true });
+        if (key === 'C-o' && mode === 'INSERT') {
+            this.pending('C-o');
+            return true;
+        }
+        if (this.keys === 'C-o') {
+            this.pending('');
+            if (key.length === 1) this.normal(ed, key);
+            this.pending('');
             return true;
         }
         if (mode === 'MARK') {
@@ -170,24 +415,24 @@ class Plugin extends AppPlugin {
                 return true;
             }
         }
-        if (key === 'M-w' || key === 'C-w' || key === 'M-d' || key === 'C-k' || key === 'C-S-k') {
+        if (key === 'M-w' || key === 'C-w' || key === 'M-d' || key === 'C-k' ||
+            key === 'C-S-k' || key === 'C-backspace' || key === 'C-delete' || key === 'C-S-backspace') {
             if (ed.collapsed) {
                 if (key === 'C-w') ed.wordRange(-1);
-                if (key === 'M-d') ed.wordRange(1);
-                if (key === 'C-k') ed.toEnd();
-                if (key === 'C-S-k') ed.lines(1);
+                if (key === 'M-d' || key === 'C-delete') ed.wordRange(1);
+                if (key === 'C-backspace') ed.span(-ed.col, 0);
+                if (key === 'C-k' || key === 'C-S-k' || key === 'C-S-backspace') ed.toEnd();
             }
             this.edit(ed, key === 'M-w' ? 'y' : 'd');
-            if (mode === 'MARK') this.setMode(this.state.returnTo);
-            else if (!insert) this.setMode('NORMAL');
+            this.finishRegion();
             return true;
         }
         if (key === 'C-y' && this.register) {
             ed.paste(this.register, 'caret');
             return true;
         }
-        if (key === 'M-o' || key === 'S-Enter' || key === 'C-o') {
-            ed.openBelow(key === 'C-o');
+        if (key === 'C-o') {
+            ed.openBelow(true);
             return true;
         }
         if (insert || mode === 'MARK') {
@@ -197,15 +442,6 @@ class Plugin extends AppPlugin {
                 ed.apply('d');
                 return true;
             }
-            if (mode === 'INSERT' && key === 'j' && !e.repeat && ed.collapsed) {
-                // The first j is ordinary input, never buffered across focus changes.
-                if (j && e.timeStamp - j.time <= 150 && j.item === ed.item && j.col + 1 === ed.col &&
-                    ed.eraseEscapeKey(j.col)) {
-                    this.setMode('NORMAL');
-                    return true;
-                }
-                this.j = { item: ed.item, col: ed.col, time: e.timeStamp };
-            }
             return false;
         }
         if (key === 'C-r') {
@@ -213,7 +449,7 @@ class Plugin extends AppPlugin {
             return true;
         }
         if (key === 'C-d' || key === 'C-u') {
-            ed.action(key === 'C-d' ? 'nav.pageDown' : 'nav.pageUp');
+            ed.scroll(key === 'C-d' ? 0.5 : -0.5);
             return true;
         }
         if (key === 'Enter' || key === 'Backspace' || key === 'Delete') {
@@ -232,6 +468,213 @@ class Plugin extends AppPlugin {
         return true;
     }
 
+    finishRegion() {
+        if (this.state.mode === 'MARK') this.setMode(this.state.returnTo);
+        else if (this.commandMode) this.setMode('NORMAL');
+    }
+
+    command(ed, name) {
+        if (jumps[name]) return new Jump(this, ed, jumps[name]).start();
+        if (name === 'evil-window-exchange') return this.windowCommand(ed, 'exchange');
+        const action = editorActions[name];
+        if (action) return ed.action(action);
+        if (name.startsWith('org-roam-dailies-')) return this.daily(ed, name.split('-').at(-1), name);
+        if (name.startsWith('evil-window-')) return this.windowCommand(ed, name.slice(12));
+        switch (name) {
+            case 'winner-undo': return this.layout(ed, 'undo');
+            case 'winner-redo': return this.layout(ed, 'redo');
+            case 'balance-windows': return this.layout(ed, { type: 'balance' });
+            case 'ace-swap-window': return new Jump(this, ed, ['panel']).start();
+            case 'switch-to-buffer-other-window': return this.otherBuffer();
+            case 'crux-switch-to-previous-buffer': return this.windowCommand(ed, 'back');
+            case 'ivy-switch-buffer': return ed.shortcut('P', { ctrlKey: true, shiftKey: true });
+            case 'tab-bar-switch-to-prev-tab': return this.windowCommand(ed, 'prev');
+            case 'evil-tab-next': return this.windowCommand(ed, 'next');
+            case 'evil-backward-section-begin': case 'evil-forward-section-begin': {
+                const step = name === 'evil-backward-section-begin' ? -1 : 1;
+                let { item, row = 0 } = this.state.head;
+                while ((item = step < 0 ? item.ae : item.Ie)) {
+                    row += step;
+                    if (item.state.type !== 'heading' || !NoteEditor.writable(item)) continue;
+                    this.state.head = { item, row, col: 0 };
+                    ed.visual(this.state);
+                    break;
+                }
+                return;
+            }
+            case 'helm-M-x': return ed.shortcut('x', { altKey: true });
+            case 'org-iswitchb': case 'helm-buffers-list': case '+helm/workspace-mini':
+            case 'helm-find-files': case '+helm/projectile-find-file': case '+default/find-in-notes':
+            case 'org-roam-node-find': return ed.shortcut('P', { ctrlKey: true, shiftKey: true });
+            case 'org-capture': case 'org-roam-capture':
+                if (ed.collapsed) ed.shortcut('N', { ctrlKey: true, shiftKey: true });
+                return;
+            case 'org-roam-node-insert': return ed.menu('link_to');
+            case 'org-roam-buffer-toggle': return ed.backlinks();
+            case 'org-todo': return ed.menu('flag');
+            case 'org-schedule': return ed.menu(ed.item.state.type === 'task' ? 'schedule' : 'datetime');
+            case 'org-deadline': case 'org-time-stamp': return ed.menu('datetime');
+            case 'org-toggle-heading': return ed.toggleType('heading');
+            case 'org-toggle-item': return ed.toggleType('ulist');
+            case 'mark-whole-buffer': {
+                const items = ed.item.parent_container.getItems();
+                const first = items.find(NoteEditor.writable), last = items.findLast(NoteEditor.writable);
+                if (first && last) ed.select(first.P(0), last.P(-1));
+                return;
+            }
+            case 'org-agenda': case 'org-todo-list':
+                return this.ui.getActivePanel().navigateTo({
+                    type: 'search_panel', rootId: null, subId: null, workspaceGuid: this.getWorkspaceGuid(),
+                    state: { searchQuery: '@task' },
+                });
+            case '+default/search-project': case '+default/search-buffer': case 'swiper':
+                return ed.shortcut('s', { ctrlKey: true });
+            case 'crux-visit-term-buffer': return ed.shortcut('I', { altKey: true, shiftKey: true });
+            case 'crux-rename-file-and-buffer': return ed.shortcut('F2');
+            case 'crux-other-window-or-switch-buffer':
+                return this.windowCommand(ed, this.ui.getPanels().length > 1 ? 'next' : 'back');
+            case 'split-window-right': case 'split-window-below': return this.windowCommand(ed, 'vsplit');
+            case 'ace-window': return this.windowCommand(ed, 'next');
+            case 'doom/window-enlargen': return this.layout(ed, { type: 'focus' });
+            case 'kill-current-buffer': case '+workspace/close-window-or-workspace': case 'evil-quit':
+                return this.windowCommand(ed, 'close');
+            case 'previous-buffer': case 'better-jumper-jump-backward': case 'evil-switch-to-windows-last-buffer':
+                return this.windowCommand(ed, 'back');
+            case 'next-buffer': return this.windowCommand(ed, 'forward');
+            case '+workspace/other': case '+workspace/switch-left': case '+workspace:switch-previous':
+                return ed.workspace(-1);
+            case '+workspace/switch-right': case '+workspace:switch-next': return ed.workspace(1);
+            case 'org-cycle': case 'origami-toggle-node': return ed.fold('toggle');
+            case '+org/close-fold': return ed.fold('fold');
+            case '+org/open-fold': return ed.fold('unfold');
+            case 'org-kill-note-or-show-branches': return ed.outline('k');
+            case 'org-fold-reveal': return ed.fold('unfold', 'descendants');
+            case 'hydra-outline/body': return this.pending('M-o');
+            case 'org-previous-visible-heading': return ed.outline('p');
+            case 'org-next-visible-heading': return ed.outline('n');
+            case 'org-up-element': case 'org-up-heading': return ed.outline('u');
+            case 'org-down-element': return ed.goItem(ed.item.firstChild());
+            case 'org-forward-heading-same-level': return ed.outline('f');
+            case 'org-backward-heading-same-level': return ed.outline('b');
+            case 'org-forward-element': return ed.goItem(ed.item.Ie);
+            case 'org-backward-element': return ed.goItem(ed.item.ae);
+            case 'org-narrow-to-subtree': return ed.shortcut('ArrowDown', { altKey: true });
+            case 'bh/widen': return ed.shortcut('ArrowUp', { altKey: true });
+            case 'org-ctrl-c-ctrl-c':
+                if (ed.item.state.type === 'task') ed.action('editor.toggleCheckbox');
+                return;
+            case 'crux-smart-open-line': case '+org/insert-item-below': case '+org/shift-return':
+            case 'org-meta-return': return ed.openBelow(false);
+            case 'crux-duplicate-current-line-or-region':
+                if (ed.collapsed) ed.action('editor.duplicateLine');
+                else ed.transform('duplicate');
+                return this.finishRegion();
+            case 'crux-upcase-region': case 'evil-upcase': ed.transform('upper'); return this.finishRegion();
+            case 'crux-downcase-region': case 'evil-downcase': ed.transform('lower'); return this.finishRegion();
+            case 'crux-capitalize-region': ed.transform('capitalize'); return this.finishRegion();
+            case 'er/mark-symbol':
+                if (ed.symbol() && this.state.mode !== 'MARK') {
+                    this.setMode('MARK', { returnTo: this.commandMode ? 'NORMAL' : this.state.mode });
+                }
+                return;
+            case 'embrace-commander': return this.pending('Embrace');
+            case 'evil-surround-region': return this.pending('Embrace a');
+            case 'kill-region': this.edit(ed, 'd'); return this.finishRegion();
+            case 'evil-delete-back-to-indentation':
+                if (ed.collapsed && ed.col > ed.indent()) ed.span(ed.indent() - ed.col, 0);
+                this.edit(ed, 'd');
+                return;
+            case 'evil-copy-from-above': return ed.copyAbove();
+            case 'evil-scroll-line-up': case 'evil-scroll-line-down': case 'recenter-top-bottom':
+                return ed.scrollLine(name);
+            case 'evil-snipe-s': case 'evil-snipe-S': return this.pending(name.at(-1));
+            case 'evil-snipe-repeat': case 'evil-snipe-repeat-reverse':
+                if (this.snipe) ed.find(this.snipe.text, this.snipe.reverse !== name.endsWith('-reverse'));
+                return;
+        }
+    }
+
+    windowCommand(ed, action) {
+        if (action === 'back' || action === 'forward') return ed.shortcut(action === 'back' ? '[' : ']', { altKey: true });
+        if (action === 'vsplit' || action === 'split') return ed.shortcut('\\', { ctrlKey: true });
+        const panels = this.ui.getPanels().filter(p => !p.isSidebar());
+        const active = this.ui.getActivePanel()?.getId();
+        const index = panels.findIndex(p => p.getId() === active);
+        if (index < 0 || panels.length < 2) return;
+        if (action === 'exchange') return this.swap(ed, panels[(index + 1) % panels.length]);
+        const current = panels[index];
+        if (action === 'close') return this.ui.closePanel(current);
+        let target;
+        if (action === 'mru') target = panels.find(p => p.getId() === this.previousPanel);
+        else if (action === 'next' || action === 'prev') {
+            target = panels[(index + (action === 'next' ? 1 : -1) + panels.length) % panels.length];
+        } else if (action === 'top-left') target = panels[0];
+        else if (action === 'bottom-right') target = panels.at(-1);
+        else {
+            const rect = current.getElement()?.getBoundingClientRect();
+            if (!rect) return;
+            let nearest = Infinity;
+            for (const p of panels) {
+                const box = p.getElement()?.getBoundingClientRect();
+                if (!box || p === current) continue;
+                // Panel edges can overlap during a split/focus animation.
+                const dx = box.left + box.width / 2 - rect.left - rect.width / 2;
+                const dy = box.top + box.height / 2 - rect.top - rect.height / 2;
+                const direction = Math.abs(dx) > Math.abs(dy)
+                    ? (dx < 0 ? 'left' : 'right') : (dy < 0 ? 'up' : 'down');
+                const distance = dx * dx + dy * dy;
+                if (direction === action && distance > 0 && distance < nearest) {
+                    target = p;
+                    nearest = distance;
+                }
+            }
+        }
+        if (target) this.ui.setActivePanel(target);
+    }
+
+    daily(ed, day, command) {
+        const panel = this.ui.getActivePanel();
+        if (day === 'date') {
+            const calendar = panel.getElement()?.querySelector('[data-action=\"plugin.journal_open_calendar\"]');
+            if (calendar) calendar.click();
+            else ed.shortcut('P', { ctrlKey: true, shiftKey: true });
+            return;
+        }
+        const user = this.data.getActiveUsers().find(u => u.guid === ed.view.universe.userId);
+        if (!user) return;
+        const date = new Date();
+        if (day === 'note') {
+            const current = panel.getActiveRecord()?.getJournalDetails();
+            if (current) date.setTime(current.date.getTime());
+            date.setDate(date.getDate() + (command.includes('previous') ? -1 : 1));
+        } else if (day !== 'today') date.setDate(date.getDate() + (day === 'tomorrow' ? 1 : -1));
+        panel.navigateToJournal(user, new DateTime(date));
+    }
+
+    embrace(ed, key) {
+        const pending = this.keys.slice('Embrace'.length).trim();
+        this.pending('');
+        if (key.length !== 1) return true;
+        if (!pending) {
+            if ('acd'.includes(key)) this.pending(`Embrace ${key}`);
+            return true;
+        }
+        if (pending === 'a' && ed.collapsed) {
+            if (key === 'w' || key === 's') {
+                if (key === 's') ed.symbol();
+                else ed.object(false);
+                if (!ed.collapsed) this.pending('Embrace a');
+            }
+        } else if (pending === 'c' && pairs[key]) this.pending(`Embrace c${key}`);
+        else {
+            if (pending === 'a' && pairs[key]) ed.transform('wrap', pairs[key]);
+            if (pending === 'd' && pairs[key]) ed.changePair(pairs[key], ['', '']);
+            if (pending.startsWith('c') && pairs[key]) ed.changePair(pairs[pending[1]], pairs[key]);
+            this.finishRegion();
+        }
+        return true;
+    }
+
     edit(ed, op) {
         const clip = ed.apply(op);
         if (clip) this.register = clip;
@@ -239,21 +682,7 @@ class Plugin extends AppPlugin {
     }
 
     normal(ed, keys) {
-        if (keys.startsWith(' ')) {
-            if ([' ', ' j', ' jk', ' f', ' w'].includes(keys)) return this.pending(keys);
-            switch (keys) {
-                case '  ': case ' .': case ' ff': ed.shortcut('P', { ctrlKey: true, shiftKey: true }); break;
-                case ' :': ed.shortcut('x', { altKey: true }); break;
-                case ' jt': case ' jkt': ed.shortcut('j', { ctrlKey: true }); break;
-                case ' jn': ed.shortcut('N', { ctrlKey: true, shiftKey: true }); break;
-                case ' jkb': ed.journal('previous_day'); break;
-                case ' jkf': ed.journal('next_day'); break;
-                case ' jkd': ed.journal('open_calendar'); break;
-                case ' ww': ed.shortcut('Tab', { ctrlKey: true }); break;
-                case ' wv': ed.shortcut('\\', { ctrlKey: true }); break;
-            }
-            return;
-        }
+        if (this.keys) this.pending('');
         const visual = this.state.mode === 'VISUAL' || this.state.mode === 'LINE';
         if (visual && ['d', 'x', 'c', 'y'].includes(keys)) {
             const ok = this.edit(ed, keys === 'x' ? 'd' : keys);
@@ -308,18 +737,14 @@ class Plugin extends AppPlugin {
                 this.setMode('INSERT');
                 break;
             case 'u': ed.shortcut('z', { ctrlKey: true }); break;
-            case '/': ed.shortcut('s', { ctrlKey: true }); break;
             case 'p': case 'P': if (this.register) ed.paste(this.register, motion); break;
             case '.': if (this.lastEdit) this.normal(ed, this.lastEdit); break;
             case 'D': case 'C': case 'Y': this.normal(ed, ({ D: 'd$', C: 'c$', Y: 'y$' })[motion]); break;
-            case 'x': case 'X': case 's':
+            case 'x': case 'X':
                 if (!ed.collapsed) return;
                 if (motion === 'X') ed.span(-count, 0);
                 else ed.span(0, count);
-                if (this.edit(ed, 'd')) {
-                    if (motion === 's') this.setMode('INSERT');
-                    else this.lastEdit = keys;
-                }
+                if (this.edit(ed, 'd')) this.lastEdit = keys;
                 break;
             case 'gg': case 'G': ed.buffer(motion === 'G', times && count); break;
             case 'za': ed.action('nav.toggleFold'); break;
@@ -333,6 +758,680 @@ class Plugin extends AppPlugin {
                 else ed.motion(motion, count, false);
         }
     }
+}
+
+// Emacs key-chord matches both orders. jj belongs to evil-escape, not key-chord.
+const chordBindings = {
+    "jw": "avy-goto-word-1", "jl": "avy-goto-line", "jk": "avy-goto-char",
+    "ji": "org-roam-node-insert", "jr": "org-roam-buffer-toggle",
+    "DD": "winner-redo", "pp": "ace-swap-window", "JJ": "crux-switch-to-previous-buffer",
+    "bf": "helm-buffers-list", "bg": "switch-to-buffer-other-window", "BB": "ivy-switch-buffer",
+    "fj": "doom/window-enlargen", "dj": "balance-windows", ",,": "prefix"
+};
+const chordKeys = new Map();
+for (const [pair, command] of Object.entries(chordBindings)) {
+    chordKeys.set(pair, command);
+    chordKeys.set(pair[1] + pair[0], command);
+}
+const chordStarts = new Set(Object.keys(chordBindings).join(''));
+
+function jumpTargets(view, kind, query = '') {
+    const targets = [];
+    if (globalThis.g_virtual_input?.view !== view || !view?.co() || (kind === 'char' && !query)) return targets;
+    const scroll = view.$scroll_container;
+    const items = view.selection.Y()?.list_item?.parent_container?.getItems();
+    if (!scroll?.isConnected || !items?.length) return targets;
+    const viewport = scroll.getBoundingClientRect();
+    const visibility = { visibilityProperty: true, opacityProperty: true, contentVisibilityAuto: true };
+    const text = query.normalize();
+    const ignoreCase = text === text.toLowerCase();
+
+    function add(item, col) {
+        // Consume whole editor graphemes, even when the query spans several formatted runs.
+        let end = col;
+        for (let offset = 0; offset < text.length;) {
+            const grapheme = item.In(end++);
+            if (!grapheme) return;
+            const part = ignoreCase ? grapheme.toLowerCase().normalize() : grapheme.normalize();
+            if (!text.startsWith(part, offset)) return;
+            offset += part.length;
+        }
+        let rect;
+        for (let i = col; i === col || i < end; i++) {
+            const position = item.P(i);
+            const node = position.linespan?.$node;
+            if (!node || !item.$line.contains(node) || !node.checkVisibility(visibility)) return;
+            let box = position.getBoundingClientRect();
+            if (kind === 'line' && !box.width && !item.ki()) {
+                const row = item.$line.getBoundingClientRect();
+                box = new DOMRect(row.left, row.top, 1, row.height);
+            }
+            if (!box.width || !box.height || box.left < viewport.left || box.right > viewport.right ||
+                box.top < viewport.top || box.bottom > viewport.bottom) return;
+            rect ??= box;
+        }
+        targets.push({ item, col, rect });
+    }
+
+    function collect(item) {
+        if (kind === 'line' || kind === 'heading') {
+            if (kind === 'line' || item.state.type === 'heading') add(item, 0);
+            return;
+        }
+        const length = item.ki();
+        if (kind === 'char') {
+            for (let col = 0; col < length; col++) add(item, col);
+            return;
+        }
+        let inWord = false;
+        for (let col = 0; col <= length; col++) {
+            const word = col < length && NoteEditor.kind(item, col) === 'word';
+            if (word && !inWord && kind === 'word') add(item, col);
+            if (!word && inWord && kind === 'end') add(item, col - 1);
+            inWord = word;
+        }
+    }
+
+    // Search in document order. Folded and unmounted rows cannot bound either half.
+    function visit(first, last) {
+        if (first >= last) return;
+        const mid = (first + last) >>> 1;
+        for (let i = mid; i < last; i++) {
+            const item = items[i], line = item.$line;
+            if (!line?.isConnected || !scroll.contains(line) || !NoteEditor.writable(item) ||
+                !item.Se() || !item.linespans.length) continue;
+            const bounds = line.getBoundingClientRect();
+            if (!bounds.height) continue;
+            if (bounds.bottom > viewport.top) visit(first, mid);
+            if (bounds.top < viewport.bottom) {
+                if (bounds.bottom > viewport.top) collect(item);
+                visit(i + 1, last);
+            }
+            return;
+        }
+        visit(first, mid);
+    }
+
+    visit(0, items.length);
+    return targets;
+}
+
+const jumps = {
+    'avy-goto-line': ['line'], 'avy-goto-word-1': ['word', 1], 'avy-goto-char': ['char', 1],
+    'evil-avy-goto-char-2': ['char', 2], 'evil-avy-goto-char-timer': ['char', 'timer'],
+    'evilem-motion-next-line': ['line', 0, 1], 'evilem-motion-previous-line': ['line', 0, -1],
+    'evilem-motion-forward-word-begin': ['word', 0, 1], 'evilem-motion-backward-word-begin': ['word', 0, -1],
+    'evilem-motion-forward-word-end': ['end', 0, 1], '+org/goto-visible': ['heading'],
+    'evilem-motion-find-char': ['char', 1, 1], 'evilem-motion-find-char-backward': ['char', 1, -1],
+    'evilem-motion-find-char-to': ['char', 1, 1, -1], 'evilem-motion-find-char-to-backward': ['char', 1, -1, 1],
+};
+
+class Jump {
+    constructor(plugin, ed, [kind, length = 0, direction = 0, offset = 0]) {
+        this.plugin = plugin;
+        this.editor = ed;
+        this.kind = kind;
+        this.length = length;
+        this.direction = direction;
+        this.offset = offset;
+        this.query = '';
+        this.prefix = '';
+    }
+
+    start() {
+        this.plugin.pending('');
+        this.plugin.jump = this;
+        if (this.kind === 'panel') return this.choose(this.panelTargets());
+        if (!this.length) return this.search();
+        this.prompt();
+    }
+
+    prompt() {
+        const what = this.kind === 'word' ? 'word' : this.length === 1 ? 'character' : 'text';
+        this.plugin.pending(`Avy ${what}: ${this.query}`);
+    }
+
+    close() {
+        clearTimeout(this.timer);
+        cancelAnimationFrame(this.frame);
+        this.layer?.remove();
+        this.plugin.jump = null;
+        this.plugin.pending('');
+    }
+
+    input(key, repeat) {
+        if (repeat) return;
+        if (key === 'Escape' || key === 'C-g' || key === 'C-[') return this.close();
+        if (this.frame) return;
+        if (this.targets) {
+            if (key === 'Backspace' && this.prefix) this.prefix = this.prefix.slice(0, -1);
+            else this.prefix += key;
+            return this.render();
+        }
+        if (key === 'Backspace') this.query = Array.from(this.query).slice(0, -1).join('');
+        else if (key === 'Enter' && this.query) return this.search();
+        else if (Array.from(key).length === 1) this.query += key;
+        else return this.close();
+        if (Array.from(this.query).length === this.length) return this.search();
+        this.prompt();
+        clearTimeout(this.timer);
+        if (this.length === 'timer' && this.query) this.timer = setTimeout(() => this.search(), 500);
+    }
+
+    search(painted = false) {
+        clearTimeout(this.timer);
+        const ed = this.editor;
+        if (!ed.focused()) return this.close();
+        // Removing an Insert-mode chord can leave its text run detached until
+        // the next paint. A running panel transform also changes all rectangles.
+        const animations = document.body.getAnimations().filter(a => a.playState === 'running' &&
+            Number.isFinite(a.effect?.getComputedTiming().endTime));
+        if (animations.length || (!painted && !ed.view.selection.Y()?.linespan?.$node?.isConnected)) {
+            this.plugin.pending('Avy');
+            const repaint = () => {
+                if (this.plugin.jump !== this) return;
+                this.frame = requestAnimationFrame(() => {
+                    this.frame = null;
+                    this.search(true);
+                });
+            };
+            if (animations.length) Promise.allSettled(animations.map(a => a.finished)).then(repaint);
+            else repaint();
+            return;
+        }
+        let targets = jumpTargets(ed.view, this.kind, this.query);
+        if (this.direction || (this.kind === 'char' && this.length === 1)) {
+            const origin = ed.view.selection.Y()?.getBoundingClientRect();
+            if (!origin) return this.close();
+            const distance = target => {
+                const dy = target.rect.top - origin.top;
+                return Math.abs(dy) > origin.height / 2 ? dy * window.innerWidth : target.rect.left - origin.left;
+            };
+            if (this.direction) {
+                targets = targets.filter(target => this.kind === 'line'
+                    ? (target.rect.top - origin.top) * this.direction > origin.height / 2
+                    : distance(target) * this.direction > 0);
+                if (this.direction < 0) targets.reverse();
+            } else targets.sort((a, b) => Math.abs(distance(a)) - Math.abs(distance(b)));
+        }
+        this.choose(targets);
+    }
+
+    panelTargets() {
+        const active = this.plugin.ui.getActivePanel().getId();
+        const targets = [];
+        for (const panel of this.plugin.ui.getPanels()) {
+            if (panel.isSidebar() || panel.getId() === active) continue;
+            const rect = panel.getElement()?.closest('.panel')?.getBoundingClientRect();
+            if (rect?.width > 0 && rect.left < innerWidth && rect.right > 0) targets.push({ panel, rect });
+        }
+        return targets;
+    }
+
+    choose(targets) {
+        if (!targets.length) return this.close();
+        if (this.kind === 'panel' && targets.length === 1) return this.accept(targets[0]);
+        this.plugin.pending(this.kind === 'panel' ? 'Swap panel' : 'Avy');
+        const alphabet = 'asdfghjkl';
+        let digits = 1;
+        while (alphabet.length ** digits < targets.length) digits++;
+        this.targets = targets;
+        for (const [index, target] of targets.entries()) {
+            let n = index;
+            target.code = '';
+            for (let i = 0; i < digits; i++) {
+                target.code = alphabet[n % alphabet.length] + target.code;
+                n = Math.floor(n / alphabet.length);
+            }
+        }
+        const layer = this.layer = document.createElement('div');
+        layer.setAttribute('data-doom-avy', '');
+        layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:10001';
+        layer.setAttribute('aria-label', 'Jump targets');
+        document.body.append(layer);
+        this.render();
+    }
+
+    render() {
+        const hints = document.createDocumentFragment();
+        const active = this.targets.filter(t => t.code.startsWith(this.prefix));
+        if (!active.length) return this.close();
+        if (active[0].code === this.prefix) return this.accept(active[0]);
+        const columns = active[0].code.length - this.prefix.length;
+        const width = columns * 8 + 3;
+        // Adjacent hits may be one glyph apart. Reveal one digit at a time there.
+        const crowded = new Set();
+        if (columns > 1) {
+            const sorted = [...active].sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+            for (let i = 1; i < sorted.length; i++) {
+                const a = sorted[i - 1], b = sorted[i];
+                if (b.rect.top < a.rect.bottom && Math.abs(b.rect.left - a.rect.left) < width) {
+                    crowded.add(a);
+                    crowded.add(b);
+                }
+            }
+        }
+        for (const target of active) {
+            const { rect, code } = target;
+            const hint = document.createElement('span');
+            const label = code.slice(this.prefix.length);
+            hint.textContent = crowded.has(target) ? label[0] : label;
+            let left = rect.left;
+            if (this.kind === 'line') left -= width + 5;
+            if (this.kind === 'panel') left += rect.width / 2;
+            hint.style.cssText = `position:absolute;left:${Math.max(0, Math.min(left, innerWidth - width))}px;
+                top:${rect.top + (this.kind === 'panel' ? 24 : Math.max(0, (rect.height - 17) / 2))}px;
+                background:var(--text-hilite,#f3f6f0);color:var(--color-bg-900,#0c1715);
+                font:700 13px/17px var(--font-mono,monospace);padding:0 1px;border-radius:2px;`;
+            hints.append(hint);
+        }
+        this.layer.replaceChildren(hints);
+    }
+
+    accept(target) {
+        this.close();
+        const ed = this.editor;
+        if (!ed.focused()) return;
+        if (target.panel) return this.plugin.swap(ed, target.panel);
+        const { item, col } = target;
+        if (!NoteEditor.writable(item) || !item.$line?.isConnected || col > item.ki()) return;
+        const point = Math.max(0, Math.min(item.ki(), col + this.offset));
+        const state = this.plugin.state;
+        if (state.mode === 'VISUAL' || state.mode === 'LINE') {
+            const items = item.parent_container.getItems();
+            state.head = { item, col: point, row: items.indexOf(item) - items.indexOf(state.anchor.item) };
+            ed.visual(state);
+        } else ed.goItem(item, point);
+    }
+}
+
+class PrefixDisplay {
+    constructor(status) {
+        this.status = status;
+    }
+
+    update(keys, map, view) {
+        if (!view?.selection) return this.hide();
+        if (this.root) return this.#show(keys, map, !view.selection.isCollapsed());
+        clearTimeout(this.timer);
+        this.timer = setTimeout(() => {
+            this.timer = null;
+            if (globalThis.g_virtual_input?.view === view && view.co() && view.selection) {
+                this.#show(keys, map, !view.selection.isCollapsed());
+            }
+        }, 1000);
+    }
+
+    hide() {
+        clearTimeout(this.timer);
+        this.timer = null;
+        this.root?.remove();
+        this.root = null;
+    }
+
+    static #groups = {
+        TAB: 'workspaces', b: 'pages', f: 'find', p: 'project', w: 'panels', s: 'search', l: 'zoom',
+        j: 'journal', 'j k': 'daily notes', n: 'notes', 'n j': 'journal', 'n r': 'pages', 'n r d': 'journal',
+        m: 'outline', 'm s': 'subtree', 'm d': 'dates', 'm l': 'links', 'm m': 'pages', 'm m d': 'journal',
+        'C-x': 'checkbox', 'g s': 'jump', 't a': 'fold',
+    };
+
+    static #labels = {
+        'evil-avy-goto-char-2': 'two characters', 'evil-avy-goto-char-timer': 'type to jump',
+        'winner-undo': 'undo layout', 'balance-windows': 'balance panels', 'evil-window-exchange': 'swap panels',
+        '+org/goto-visible': 'heading', 'helm-M-x': 'commands', 'org-roam-node-insert': 'link to page', 'org-roam-buffer-toggle': 'backlinks',
+        'org-todo': 'task status', 'org-toggle-item': 'toggle bullet', 'org-ctrl-c-ctrl-c': 'toggle task',
+        'org-kill-note-or-show-branches': 'expand subtree', 'org-fold-reveal': 'expand descendants',
+        'org-up-element': 'parent', 'org-up-heading': 'parent', 'org-down-element': 'first child',
+        'org-forward-element': 'next item', 'org-backward-element': 'previous item',
+        'org-forward-heading-same-level': 'next sibling', 'org-backward-heading-same-level': 'previous sibling',
+        'org-open-at-point': 'open link menu', 'org-narrow-to-subtree': 'zoom in', 'bh/widen': 'zoom out',
+        'org-time-stamp': 'date and time', 'org-deadline': 'date and time', 'origami-toggle-node': 'toggle fold',
+        'mark-whole-buffer': 'select all', 'kill-region': 'cut selection', 'embrace-commander': '+embrace',
+        'crux-rename-file-and-buffer': 'rename page', 'crux-duplicate-current-line-or-region': 'duplicate',
+        'crux-visit-term-buffer': 'terminal', 'doom/window-enlargen': 'maximize panel',
+        'evil-window-mru': 'last panel', 'evil-window-top-left': 'first panel', 'evil-window-bottom-right': 'last panel',
+        'ace-window': 'next panel', 'evil-tab-next': 'next panel', 'tab-bar-switch-to-prev-tab': 'previous panel',
+    };
+
+    #label(name) {
+        if (PrefixDisplay.#labels[name]) return PrefixDisplay.#labels[name];
+        if (name.startsWith('org-roam-dailies-')) return name.split('-').at(-1) === 'note'
+            ? name.split('-').at(-2) + ' day' : name.split('-').at(-1) === 'date' ? 'choose date' : name.split('-').at(-1);
+        if (/^helm-|^\+helm\/|find-in-notes|iswitchb|roam-node-find/.test(name)) return 'find page';
+        if (/^\+default\/search-|^swiper$/.test(name)) return 'search';
+        if (/^org-(roam-)?capture$/.test(name)) return 'new page';
+        if (/^org-(agenda|todo-list)$/.test(name)) return 'tasks';
+        if (/^\+workspace\/(other|switch-left)$|switch-previous$/.test(name)) return 'previous workspace';
+        if (/^\+workspace[/:]switch-(right|next)$/.test(name)) return 'next workspace';
+        if (/^evil-window-v?split$|^split-window-/.test(name)) return 'split panel';
+        if (/^evil-quit$|^kill-current-buffer$|close-window-or-workspace/.test(name)) return 'close panel';
+        if (/^previous-buffer$|windows-last-buffer/.test(name)) return 'back';
+        if (name === 'next-buffer') return 'forward';
+        return name.replace(/^(?:\+\w+\/|org-|crux-|evilem-motion-|evil-|avy-)/, '')
+            .replace(/^window-/, 'panel-').replace(/-visible-heading$/, '-heading').replace(/-(region|buffer)$/, '')
+            .replace(/^upcase$/, 'uppercase').replace(/^downcase$/, 'lowercase').replace(/[-/:]/g, ' ');
+    }
+
+    #continuations(keys, map, hasSelection) {
+        if (keys === 'M-o') return {
+            q: 'fold all', t: 'fold all', a: 'unfold all', c: 'fold', d: 'fold', l: 'fold children',
+            e: 'unfold', i: 'unfold', s: 'expand subtree', k: 'expand subtree', o: 'fold others',
+            u: 'parent', b: 'previous sibling', f: 'next sibling', n: 'next heading', p: 'previous heading',
+            ';': 'new heading', z: 'exit outline',
+        };
+        if (keys === 'Embrace') return { a: '+add pair', c: '+change pair', d: '+delete pair' };
+        if (keys === 'Embrace a' && !hasSelection) return { w: '+word', s: '+symbol' };
+        const next = Object.create(null);
+        if (keys.startsWith('Embrace ')) {
+            const action = keys === 'Embrace c' ? '+replace' : keys === 'Embrace d' ? 'delete' : 'wrap';
+            for (const [key, [left, right]] of Object.entries(pairs)) next[key] = `${action} ${left}text${right}`;
+            return next;
+        }
+        if (map === orgMaps.NORMAL) {
+            if (/^\d*g$/.test(keys)) next.g = keys === 'g' ? 'first line' : 'go to line';
+            if (/^\d*z$/.test(keys)) Object.assign(next, { a: 'toggle fold', M: 'fold all', R: 'unfold all' });
+            const operator = keys.match(/^\d*([dcy])(\d*)([ia]?)$/);
+            if (operator && !hasSelection) {
+                const [, op, count, object] = operator;
+                if (object) return { w: object === 'i' ? 'inner word' : 'around word' };
+                Object.assign(next, {
+                    [op]: 'line', h: 'left', j: 'line below', k: 'line above', l: 'right',
+                    b: 'previous word', w: op === 'c' ? 'word' : 'next word', e: 'word end', '^': 'first nonblank', '$': 'line end',
+                });
+                if (!count) next['0'] = 'line start';
+                if (keys.length < 6) Object.assign(next, {
+                    i: '+inner', a: '+around', f: 'find forward', F: 'find backward', t: 'until forward', T: 'until backward',
+                });
+            }
+        }
+        const prefix = keys + ' ';
+        for (const [chord, command] of map) {
+            if (!chord.startsWith(prefix) || chord.includes(' ', prefix.length)) continue;
+            const key = chord.slice(prefix.length);
+            const group = chord.replace(/^(SPC|M-SPC|C-c) /, '');
+            next[key] = command ? this.#label(command) : '+' + (PrefixDisplay.#groups[group] ?? key);
+        }
+        return next;
+    }
+
+    #show(keys, map, hasSelection) {
+        const next = this.#continuations(keys, map, hasSelection);
+        const sorted = Object.keys(next).sort((a, b) => a.localeCompare(b, 'en'));
+        if (!sorted.length) return this.hide();
+        if (!this.root) {
+            const top = this.status.getElement()?.getBoundingClientRect().top;
+            const root = this.root = document.createElement('div');
+            root.setAttribute('data-doom-which-key', '');
+            root.setAttribute('role', 'status');
+            root.setAttribute('aria-label', 'Available keys');
+            root.style.cssText = `
+                position: fixed; inset: auto 0 ${top > 0 ? window.innerHeight - top : 28}px; z-index: 10000;
+                display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 14em), 1fr));
+                gap: 2px 1em; padding: 8px 16px; box-sizing: border-box; max-height: 25vh;
+                overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere;
+                font-size: var(--text-size-small, 13px); line-height: 1.5;
+                background: var(--color-bg-500, #192823); color: var(--color-text-300, #bfc9bd);`;
+            root.addEventListener('mousedown', event => event.preventDefault());
+            document.body.append(root);
+        }
+        const rows = document.createDocumentFragment();
+        for (const key of sorted) {
+            const row = document.createElement('div');
+            row.style.cssText = 'display: grid; grid-template-columns: 5ch 1fr; column-gap: 0.5ch; align-items: baseline';
+            const token = document.createElement('span');
+            token.style.cssText = 'font: 600 1em var(--font-mono, monospace); color: var(--text-hilite, #f3f6f0)';
+            token.textContent = key;
+            row.append(token, next[key]);
+            rows.append(row);
+        }
+        this.root.replaceChildren(rows);
+        this.root.scrollTop = 0;
+    }
+}
+
+// n = normal, v = visual, i = insert, e = Emacs. Doom's alternate leaders
+// replace SPC in i/e. check.mjs --emacs checks each expansion against live Doom.
+const orgBindings = [
+    ["nv", "evil-avy-goto-char-2", "g s s"],
+    ["nv", "evil-avy-goto-char-timer", "g s /"],
+    ["nv", "evilem-motion-next-line", "g s j"],
+    ["nv", "evilem-motion-previous-line", "g s k"],
+    ["nv", "evilem-motion-forward-word-begin", "g s w"],
+    ["nv", "evilem-motion-backward-word-begin", "g s b"],
+    ["nv", "evilem-motion-forward-word-end", "g s e"],
+    ["nv", "evilem-motion-find-char", "g s f"],
+    ["nv", "evilem-motion-find-char-backward", "g s F"],
+    ["nv", "evilem-motion-find-char-to", "g s t"],
+    ["nv", "evilem-motion-find-char-to-backward", "g s T"],
+    ["nv", "+org/goto-visible", "g s h"],
+    ["nv", "winner-undo", "C-w u"],
+    ["nvie", "winner-undo", "SPC w u"],
+    ["nv", "balance-windows", "C-w ="],
+    ["nvie", "balance-windows", "SPC w ="],
+    ["nv", "evil-window-exchange", "C-w x"],
+    ["nvie", "evil-window-exchange", "SPC w x"],
+    ["nvie", "org-agenda", ",, a"],
+    ["nvie", "org-capture", ",, c"],
+    ["nvi", "evil-window-left", "C-h"],
+    ["nvi", "evil-window-down", "C-j"],
+    ["nvi", "evil-window-up", "C-k"],
+    ["nvi", "evil-window-right", "C-l"],
+    ["nv", "evil-window-left", "C-w h", "C-w C-h"],
+    ["nv", "evil-window-down", "C-w j", "C-w C-j"],
+    ["nv", "evil-window-up", "C-w k", "C-w C-k"],
+    ["nv", "evil-window-right", "C-w l", "C-w C-l"],
+    ["nvie", "evil-window-left", "SPC w h", "SPC w C-h"],
+    ["nvie", "evil-window-down", "SPC w j", "SPC w C-j"],
+    ["nvie", "evil-window-up", "SPC w k", "SPC w C-k"],
+    ["nvie", "evil-window-right", "SPC w l", "SPC w C-l"],
+    ["nv", "evil-window-next", "C-w w"],
+    ["nv", "evil-window-prev", "C-w W"],
+    ["nv", "evil-window-mru", "C-w p", "C-w C-p"],
+    ["nv", "evil-window-top-left", "C-w t"],
+    ["nv", "evil-window-bottom-right", "C-w b"],
+    ["nv", "evil-window-vsplit", "C-w v", "C-w C-v"],
+    ["nv", "evil-window-split", "C-w s", "C-w C-s"],
+    ["nv", "evil-quit", "C-w q", "C-w C-q"],
+    ["nv", "+workspace/close-window-or-workspace", "C-w c"],
+    ["nv", "ace-window", "C-w C-w"],
+    ["nv", "doom/window-enlargen", "C-w o"],
+    ["nvie", "evil-window-next", "SPC w w"],
+    ["nvie", "evil-window-prev", "SPC w W"],
+    ["nvie", "evil-window-mru", "SPC w p"],
+    ["nvie", "evil-window-top-left", "SPC w t"],
+    ["nvie", "evil-window-bottom-right", "SPC w b"],
+    ["nvie", "evil-window-vsplit", "SPC w v", "SPC w C-v"],
+    ["nvie", "evil-window-split", "SPC w s", "SPC w C-s"],
+    ["nvie", "evil-quit", "SPC w q", "SPC w C-q"],
+    ["nvie", "doom/window-enlargen", "SPC w o"],
+    ["nvie", "+workspace/close-window-or-workspace", "C-x 0", "SPC w c", "SPC w d"],
+    ["nvie", "split-window-below", "C-x 2"],
+    ["nvie", "split-window-right", "C-x 3"],
+    ["nvie", "ace-window", "C-x o", "SPC w C-w"],
+    ["nvie", "crux-other-window-or-switch-buffer", "M-S-o"],
+    ["nvie", "helm-M-x", "SPC ;", "M-x"],
+    ["nvie", "helm-buffers-list", "C-x b", "SPC b B", "SPC <"],
+    ["nvie", "+helm/workspace-mini", "SPC ,", "SPC b b"],
+    ["nvie", "helm-find-files", "SPC f f"],
+    ["nve", "helm-find-files", "C-x C-f"],
+    ["nvie", "+helm/projectile-find-file", "SPC SPC", "SPC p f"],
+    ["nvie", "+default/find-in-notes", "SPC n f"],
+    ["nvie", "+default/search-project", "SPC /", "SPC s p"],
+    ["nvie", "+default/search-buffer", "SPC s s"],
+    ["nvie", "swiper", "SPC s b"],
+    ["nvie", "previous-buffer", "C-<f9>", "SPC b [", "SPC b p"],
+    ["nvie", "next-buffer", "C-<f10>", "SPC b ]", "SPC b n"],
+    ["nv", "previous-buffer", "[ b"],
+    ["nv", "next-buffer", "] b"],
+    ["nvie", "evil-switch-to-windows-last-buffer", "SPC `", "SPC b l"],
+    ["nvie", "kill-current-buffer", "SPC b k", "SPC b d"],
+    ["nvie", "+workspace/switch-left", "SPC TAB ["],
+    ["nvie", "+workspace/switch-right", "SPC TAB ]"],
+    ["n", "+workspace:switch-previous", "g T"],
+    ["n", "+workspace:switch-next", "g t"],
+    ["v", "tab-bar-switch-to-prev-tab", "g T"],
+    ["v", "evil-tab-next", "g t"],
+    ["nv", "better-jumper-jump-backward", "C-o", "M-,"],
+    ["nv", "crux-visit-term-buffer", "C-c t"],
+    ["nvie", "crux-rename-file-and-buffer", "C-c r"],
+    ["nvie", "crux-duplicate-current-line-or-region", "C-c d"],
+    ["nvie", "crux-upcase-region", "C-x C-u"],
+    ["nve", "crux-downcase-region", "C-x C-l"],
+    ["nvie", "crux-capitalize-region", "C-x M-c"],
+    ["nvie", "crux-smart-open-line-above", "C-S-o"],
+    ["nvie", "+org/insert-item-above", "C-S-<return>"],
+    ["nvie", "+org/insert-item-below", "C-<return>"],
+    ["nvie", "org-meta-return", "M-RET"],
+    ["nvie", "+workspace/other", "SPC ."],
+    ["n", "origami-toggle-node", "t a b"],
+    ["nve", "crux-smart-open-line", "S-RET"],
+    ["i", "+org/shift-return", "S-RET"],
+    ["nvi", "er/mark-symbol", "M-m"],
+    ["nvi", "embrace-commander", "C-,"],
+    ["nvie", "embrace-commander", "SPC e"],
+    ["nve", "kill-region", "C-x C-k"],
+    ["nvie", "mark-whole-buffer", "C-x h"],
+    ["nve", "save-buffer", "C-x C-s"],
+    ["nvie", "+format/save-buffer", "SPC b s"],
+    ["nvie", "hydra-outline/body", "M-o"],
+    ["nvie", "org-cycle", "TAB", "C-i"],
+    ["nvie", "org-shifttab", "<backtab>"],
+    ["nvie", "org-kill-note-or-show-branches", "C-c C-k"],
+    ["nvie", "org-fold-reveal", "C-c C-r"],
+    ["nvie", "org-next-visible-heading", "C-c C-n"],
+    ["nvie", "org-previous-visible-heading", "C-c C-p"],
+    ["nvie", "org-forward-heading-same-level", "C-c C-f"],
+    ["nvie", "org-backward-heading-same-level", "C-c C-b"],
+    ["nvie", "org-up-heading", "C-c C-u"],
+    ["n", "org-previous-visible-heading", "[ ["],
+    ["n", "org-next-visible-heading", "] ]"],
+    ["v", "evil-backward-section-begin", "[ ["],
+    ["v", "evil-forward-section-begin", "] ]"],
+    ["nv", "org-backward-heading-same-level", "[ h"],
+    ["nv", "org-forward-heading-same-level", "] h"],
+    ["nv", "org-up-element", "g h"],
+    ["nv", "org-down-element", "g l"],
+    ["nv", "org-forward-element", "g j"],
+    ["nv", "org-backward-element", "g k"],
+    ["nvie", "org-narrow-to-subtree", "SPC m s n"],
+    ["nvie", "bh/widen", "SPC l w", "<S-f5>"],
+    ["nvie", "org-metaup", "M-<up>"],
+    ["nvie", "org-metadown", "M-<down>"],
+    ["nvie", "org-metaleft", "M-<left>"],
+    ["nvie", "org-metaright", "M-<right>"],
+    ["nvi", "org-metaleft", "M-h"],
+    ["nvi", "org-metaright", "M-l"],
+    ["nvi", "org-metaup", "M-k"],
+    ["nvi", "org-metadown", "M-j"],
+    ["i", "org-metaleft", "C-d"],
+    ["i", "org-metaright", "C-t"],
+    ["nvie", "org-promote-subtree", "SPC m s h"],
+    ["nvie", "org-demote-subtree", "SPC m s l"],
+    ["nvie", "org-move-subtree-up", "SPC m s k"],
+    ["nvie", "org-move-subtree-down", "SPC m s j"],
+    ["nvie", "org-ctrl-c-ctrl-c", "C-c C-c"],
+    ["nvie", "org-toggle-heading", "SPC m h"],
+    ["nvie", "org-toggle-item", "SPC m i"],
+    ["nvie", "org-schedule", "C-c C-s", "SPC m d s"],
+    ["nvie", "org-deadline", "C-c C-d", "SPC m d d"],
+    ["nvie", "org-time-stamp", "SPC m d t"],
+    ["nvie", "org-todo", "C-c C-t", "SPC m t"],
+    ["nvie", "org-toggle-checkbox", "C-c C-x C-b", "SPC m x"],
+    ["nvie", "org-insert-link", "C-c C-l", "SPC m l l"],
+    ["nvie", "org-open-at-point", "C-c C-o"],
+    ["nvie", "org-agenda", "SPC n a", "<f12>"],
+    ["nvie", "org-todo-list", "SPC m T"],
+    ["nv", "org-agenda", "C-c a"],
+    ["nv", "org-iswitchb", "C-c b"],
+    ["nvie", "org-capture", "SPC n n", "C-M-r"],
+    ["nvie", "org-roam-capture", "SPC j n", "SPC n r n"],
+    ["nvie", "org-roam-node-find", "SPC n r f", "SPC m m f"],
+    ["nvie", "org-roam-node-insert", "SPC n r i", "SPC m m i", "SPC m m I"],
+    ["nvie", "org-roam-buffer-toggle", "SPC n r r", "SPC m m b", "SPC m m m"],
+    ["nvie", "org-roam-dailies-capture-today", "SPC j t", "SPC j k n", "SPC j k t", "SPC n r d n", "SPC m m d n"],
+    ["nvie", "org-roam-dailies-capture-tomorrow", "SPC j k m"],
+    ["nvie", "org-roam-dailies-capture-yesterday", "SPC j k y"],
+    ["nvie", "org-roam-dailies-capture-date", "SPC j k d", "SPC m m d v"],
+    ["nvie", "org-roam-dailies-goto-today", "SPC n j j", "SPC n r d t"],
+    ["nvie", "org-roam-dailies-goto-tomorrow", "SPC n j m", "SPC n r d m"],
+    ["nvie", "org-roam-dailies-goto-yesterday", "SPC n j y", "SPC n r d y"],
+    ["nvie", "org-roam-dailies-goto-date", "SPC n j d", "SPC n r d d"],
+    ["nvie", "org-roam-dailies-goto-previous-note", "SPC j k b", "SPC n r d b"],
+    ["nvie", "org-roam-dailies-goto-next-note", "SPC j k f", "SPC n r d f"],
+    ["nvie", "org-roam-dailies-find-today", "SPC m m d t"],
+    ["nvie", "org-roam-dailies-find-tomorrow", "SPC m m d m"],
+    ["nvie", "org-roam-dailies-find-yesterday", "SPC m m d y"],
+    ["nvie", "org-roam-dailies-find-date", "SPC m m d d"],
+    ["nvie", "org-roam-dailies-find-previous-note", "SPC m m d b"],
+    ["nvie", "org-roam-dailies-find-next-note", "SPC m m d f"],
+    ["nv", "evil-scroll-page-up", "C-b"],
+    ["nv", "evil-scroll-page-down", "C-f"],
+    ["nv", "evil-scroll-line-up", "C-y"],
+    ["nv", "evil-scroll-line-down", "C-e"],
+    ["e", "recenter-top-bottom", "C-l"],
+    ["i", "evil-delete-back-to-indentation", "C-u"],
+    ["i", "evil-copy-from-above", "C-y"],
+    ["nv", "+org/close-fold", "z c"],
+    ["nv", "+org/open-fold", "z o"],
+    ["nv", "+org/hide-next-fold-level", "z m"],
+    ["nv", "+org/show-next-fold-level", "z r"],
+    ["nv", "evil-snipe-s", "s"],
+    ["n", "evil-snipe-S", "S"],
+    ["nv", "evil-snipe-repeat", ";"],
+    ["nv", "evil-snipe-repeat-reverse", ","],
+    ["v", "evil-surround-region", "S"],
+    ["v", "evil-upcase", "U", "g U"],
+    ["v", "evil-downcase", "u", "g u"]
+];
+
+const orgMaps = { NORMAL: new Map(), VISUAL: new Map(), INSERT: new Map(), EMACS: new Map() };
+for (const [state, map] of Object.entries(orgMaps)) {
+    for (const [states, command, ...sequences] of orgBindings) {
+        if (!states.includes(state[0].toLowerCase())) continue;
+        for (let sequence of sequences) {
+            if (state === 'INSERT' || state === 'EMACS') {
+                const leader = sequence.startsWith('SPC m ') ? 'M-SPC m ' : 'C-c ';
+                sequence = sequence.replace(/^SPC (m )?/, leader);
+            }
+            for (let i = sequence.indexOf(' '); i !== -1; i = sequence.indexOf(' ', i + 1)) {
+                map.set(sequence.slice(0, i), null);
+            }
+            map.set(sequence, command);
+        }
+    }
+}
+
+const editorActions = {
+    'org-metaleft': 'editor.dedent', 'org-metaright': 'editor.indent',
+    'org-promote-subtree': 'editor.dedentTree', 'org-demote-subtree': 'editor.indentTree',
+    'org-metaup': 'editor.moveSiblingUp', 'org-metadown': 'editor.moveSiblingDown',
+    'org-move-subtree-up': 'editor.moveSiblingUp', 'org-move-subtree-down': 'editor.moveSiblingDown',
+    'save-buffer': 'editor.save', '+format/save-buffer': 'editor.save',
+    'org-open-at-point': 'nav.openRefMenu', 'org-insert-link': 'editor.url',
+    'org-toggle-checkbox': 'editor.toggleCheckbox',
+    'crux-smart-open-line-above': 'editor.insertLineAbove', '+org/insert-item-above': 'editor.insertLineAbove',
+    'evil-scroll-page-up': 'nav.pageUp', 'evil-scroll-page-down': 'nav.pageDown',
+    'org-shifttab': 'nav.toggleFoldContainer', '+org/hide-next-fold-level': 'nav.foldCascade',
+    '+org/show-next-fold-level': 'nav.unfoldCascade',
+};
+const once = new Set(['evil-quit', 'kill-current-buffer', '+workspace/close-window-or-workspace',
+    'org-capture', 'org-roam-capture', 'org-cycle', 'org-todo', 'org-toggle-checkbox', 'crux-duplicate-current-line-or-region']);
+const pairs = {
+    j: ['[[', ']]'], '(': ['(', ')'], ')': ['( ', ' )'], '[': ['[', ']'], ']': ['[ ', ' ]'],
+    '{': ['{', '}'], '}': ['{ ', ' }'], '<': ['<', '>'], '>': ['< ', ' >'],
+    ...Object.fromEntries([...`'\"*~=_/`].map(c => [c, [c, c]])),
+};
+
+const emacsNames = {
+    ' ': 'SPC', 'M- ': 'M-SPC', Tab: 'TAB', 'S-Tab': '<backtab>', 'S-Enter': 'S-RET',
+    'C-enter': 'C-<return>', 'C-S-enter': 'C-S-<return>', 'M-enter': 'M-RET',
+    F12: '<f12>', 'S-F5': '<S-f5>', 'C-f9': 'C-<f9>', 'C-f10': 'C-<f10>',
+    'M-arrowleft': 'M-<left>', 'M-arrowright': 'M-<right>', 'M-arrowup': 'M-<up>', 'M-arrowdown': 'M-<down>',
+};
+
+function emacsKey(key) {
+    return emacsNames[key] ?? key;
 }
 
 const markMotions = {
@@ -358,9 +1457,10 @@ class NoteEditor {
         return view;
     }
 
-    static atCaret(view, event) {
+    static atCaret(view, event, allowReference = false) {
         const caret = view.selection.Y?.();
-        if (!caret?.linespan || !this.writable(caret.list_item) || !view.selection.nr()) return null;
+        if (!caret || !view.selection.nr() || !this.writableLine(caret.list_item)) return null;
+        if (caret.list_item.isRef() ? !allowReference : !caret.linespan) return null;
         return new NoteEditor(view, caret, event);
     }
 
@@ -371,8 +1471,13 @@ class NoteEditor {
         }
     }
 
+    static writableLine(item) {
+        return item?.O?.() && !item.ft() && !item.table_helper &&
+            (item.isRef() ? !!item.state.props.itemref : item.he());
+    }
+
     static writable(item) {
-        return item?.O?.() && item.he?.() && !item.ft() && !item.isRef() && !item.table_helper;
+        return NoteEditor.writableLine(item) && !item.isRef();
     }
 
     constructor(view, caret, event) {
@@ -392,9 +1497,183 @@ class NoteEditor {
             key, ...options, bubbles: true, composed: true, cancelable: true,
         }));
     }
-    journal(action) {
-        this.view.editorPanel.node.querySelector(`[data-action="plugin.journal_${action}"]`)?.click();
+    panelGrid() {
+        for (let node = this.view.editorPanel; node; node = node.parent) {
+            if (node.node?.classList.contains('panels-grid')) return node;
+        }
+        return null;
     }
+
+    menu(category) {
+        this.item.Bt('handle', null, { onAfterCreated: menu => menu.preselectCategory(category) });
+    }
+
+    backlinks() {
+        const footer = this.view.editorPanel.backrefsFooter;
+        const toggle = footer?.node?.querySelector('.id--references-toggle');
+        if (toggle?.getClientRects().length) toggle.click();
+        else if (footer?.canShowFromCommandPalette()) footer.showFromCommandPalette();
+    }
+
+    toggleType(type) {
+        if (!this.collapsed || !['text', type].includes(this.item.state.type)) return;
+        this.view.undoHandler.newUndoChunk();
+        this.setType(this.item, this.item.state.type === type ? 'text' : type);
+    }
+
+    setType(item, type) {
+        if (type === 'heading') item.setHeadingSize(1);
+        item.Dt(type);
+        this.goItem(item, Math.min(this.col, item.ki()));
+    }
+
+    workspace(direction) {
+        const action = direction < 0 ? 'workspace_switch_previous' : 'workspace_switch_next';
+        for (let panel = this.view.editorPanel; panel; panel = panel.parent) {
+            if (panel.onAction?.(action, this.event)) break;
+        }
+    }
+
+    fold(operation, scope = 'item') {
+        if (this.collapsed) this.view.action_handler.ci(this.item, operation, scope);
+    }
+
+    goItem(item, col = 0) {
+        if (NoteEditor.writable(item) && item.Se()) this.select(item.P(col));
+    }
+
+    outline(key) {
+        switch (key) {
+            case 'q': case 't': this.action('nav.foldContainer'); break;
+            case 'a': this.action('nav.unfoldContainer'); break;
+            case 'c': case 'd': this.fold('fold'); break;
+            case 'l': this.fold('fold', 'children'); break;
+            case 'e': case 'i': this.fold('unfold'); break;
+            case 's': case 'k': this.fold('unfold'); this.fold('unfold', 'descendants'); break;
+            case 'u': this.goItem(this.item.me()); break;
+            case 'b': case 'f': case 'n': case 'p': {
+                const previous = key === 'p' || key === 'b';
+                const peer = key === 'b' || key === 'f';
+                const level = this.item.re();
+                let item = this.item;
+                while ((item = previous ? item.ae : item.Ie)) {
+                    if (!item.O()) continue;
+                    if (peer && item.re() < level) break;
+                    if (peer ? item.re() === level : item.state.type === 'heading' || item.firstChild()) {
+                        this.goItem(item);
+                        break;
+                    }
+                }
+                break;
+            }
+            case 'o': {
+                const path = new Set();
+                for (let i = this.item; i && !path.has(i); i = i.me()) path.add(i);
+                for (const item of this.item.parent_container.getItems()) {
+                    if (item.O() && item.firstChild() && !path.has(item)) this.view.action_handler.ci(item, 'fold', 'item');
+                }
+                break;
+            }
+            case ';': {
+                this.openBelow(false);
+                const item = this.view.selection.Y()?.list_item;
+                if (item !== this.item && NoteEditor.writable(item) && !item.ki()) this.setType(item, 'heading');
+                return false;
+            }
+            case 'z': return false;
+        }
+        return true;
+    }
+
+    scroll(fraction) {
+        const height = this.item.$node?.getBoundingClientRect().height || 24;
+        const count = Math.max(1, Math.round(this.view.$scroll_container.clientHeight * Math.abs(fraction) / height));
+        NoteEditor.vertical(this.view, this.event, fraction > 0 ? 'j' : 'k', Math.min(100, count));
+    }
+
+    scrollLine(command) {
+        const line = this.item.$node;
+        if (!line) return;
+        if (command === 'recenter-top-bottom') line.scrollIntoView({ block: 'center' });
+        else this.view.$scroll_container.scrollBy(0, line.getBoundingClientRect().height * (command.endsWith('up') ? -1 : 1));
+    }
+
+    copyAbove() {
+        const previous = NoteEditor.adjacent(this.item, true);
+        if (previous && this.collapsed && this.col < previous.ki()) {
+            const text = previous.In(this.col);
+            if (text) this.view.lo(this.event, { text });
+        }
+    }
+
+    symbol() {
+        const word = i => i >= 0 && i < this.length && /[\p{L}\p{N}_-]/u.test(this.item.In(i) ?? '');
+        let left = this.col, right = left;
+        while (word(left - 1)) left--;
+        while (word(right)) right++;
+        if (left === right) return false;
+        this.select(this.item.P(left), this.item.P(right, 'R'));
+        return true;
+    }
+
+    find(text, reverse) {
+        const step = reverse ? -1 : 1;
+        for (let item = this.item; item; item = reverse ? item.ae : item.Ie) {
+            if (!NoteEditor.writable(item) || !item.Se()) continue;
+            const last = item.ki() - text.length;
+            const start = item === this.item ? this.col + step : reverse ? last : 0;
+            for (let i = reverse ? Math.min(start, last) : start; i >= 0 && i <= last; i += step) {
+                if (item.In(i) === text[0] && item.In(i + 1) === text[1]) return this.goItem(item, i);
+            }
+        }
+    }
+
+    changePair([left, right], replacement) {
+        let start = this.col, end = this.col;
+        const matches = (i, text) => i >= 0 && i + text.length <= this.length &&
+            [...text].every((c, n) => this.item.In(i + n) === c);
+        while (start >= 0 && !matches(start, left)) start--;
+        if (start < 0) return;
+        end = Math.max(end, start + left.length);
+        while (end < this.length && !matches(end, right)) end++;
+        if (end === this.length) return;
+        this.select(this.item.P(start), this.item.P(end + right.length, 'R'));
+        this.transform('wrap', replacement, left.length, right.length);
+    }
+
+    transform(op, pair, trimStart = 0, trimEnd = 0) {
+        // Keep formatting, references and the editor's own undo transaction.
+        const range = this.view.selection.we();
+        if (range.Rm() || !range.Io() || !range.first_pos.linespan || !range.last_pos.linespan) return;
+        const data = range.Bd();
+        const fragment = data.items[0];
+        if (!fragment?.text_segments?.length) return;
+        // A full-line fragment can share its segment array with the live item.
+        const segments = fragment.text_segments.slice();
+        fragment.text_segments = segments;
+        if (op === 'duplicate') {
+            this.select(range.last_pos);
+        } else if (op === 'wrap') {
+            if (trimStart || trimEnd) {
+                const last = segments.length - 1;
+                if (typeof segments[1] !== 'string' || typeof segments[last] !== 'string' ||
+                    segments[1].length < trimStart || segments[last].length < trimEnd) return this.collapse();
+                segments[1] = segments[1].slice(trimStart);
+                segments[last] = segments[last].slice(0, -trimEnd);
+            }
+            if (pair[0]) segments.unshift('text', pair[0]);
+            if (pair[1]) segments.push('text', pair[1]);
+        } else {
+            for (let i = 0; i < segments.length; i += 2) {
+                if (!['text', 'strong', 'emphasize', 'code'].includes(segments[i])) continue;
+                const s = segments[i + 1];
+                segments[i + 1] = op === 'upper' ? s.toUpperCase() : op === 'lower' ? s.toLowerCase() :
+                    s.toLowerCase().replace(/\p{L}[\p{L}\p{N}]*/gu, word => word[0].toUpperCase() + word.slice(1));
+            }
+        }
+        this.view.lo(this.event, { thymerJson: JSON.stringify(data) });
+    }
+
     select(a, b = a) { this.view.setSelectionRange(a, b); }
     goto(col) { this.select(this.item.P(Math.min(this.length, Math.max(0, col)))); }
     collapse() { this.goto(this.col); }
@@ -423,14 +1702,14 @@ class NoteEditor {
         } else this.select(end);
     }
 
-    eraseEscapeKey(col) {
-        if (this.item.In(col) !== 'j') return false;
-        // Selecting first would start a new undo group: u would bring the j back.
+    eraseChordKey(col, key, escape) {
+        if (this.item.In(col) !== key) return false;
+        // Remove the first typed key within its undo group, not as another edit.
         const Range = this.view.selection.we().constructor;
         const range = new Range(this.item.P(col), this.item.P(col + 1, 'R'));
         if (range.Rm() || range.first_pos.W() !== col || range.last_pos.W() !== col + 1) return false;
         range.At();
-        this.goto(col - 1);
+        this.goto(escape ? col - 1 : col);
         this.view.undoHandler.newUndoChunk();
         return true;
     }
@@ -442,15 +1721,16 @@ class NoteEditor {
         return i;
     }
 
-    static adjacent(item, backward) {
+    static adjacent(item, backward, linewise = false) {
         const next = backward ? item.ae : item.Ie;
-        return this.writable(next) && next.parent_block === item.parent_block && next.re() === item.re() ? next : null;
+        const allowed = linewise ? this.writableLine(next) : this.writable(next);
+        return allowed && next.parent_block === item.parent_block && next.re() === item.re() ? next : null;
     }
 
     lines(count, backward = false, keepLine = false) {
         let end = this.item;
         for (let i = 1; i < count; i++) {
-            const next = NoteEditor.adjacent(end, backward);
+            const next = NoteEditor.adjacent(end, backward, !keepLine);
             if (!next) break;
             end = next;
         }
@@ -541,6 +1821,22 @@ class NoteEditor {
         } else {
             this.select(a.P(Math.min(a.ki(), anchor.col + Number(reverse))), b.P(Math.min(b.ki(), head.col + Number(!reverse))));
         }
+        // The forward endpoint is exclusive. Its glyph can have a different
+        // width or even be on the following wrapped row.
+        const caret = this.view.selection._caret?.$caret;
+        if (!caret) return;
+        const last = b.ki() - 1;
+        const active = !reverse && last >= 0 && b.P(mode === 'LINE' ? last : Math.min(head.col, last));
+        const end = this.view.selection.Y();
+        if (!active?.linespan?.$node?.isConnected || !end?.linespan?.$node?.isConnected) {
+            caret.dataset.doomCursor = 'hollow';
+            return;
+        }
+        const glyph = active.getBoundingClientRect(), edge = end.getBoundingClientRect();
+        caret.dataset.doomWidth = glyph.width;
+        caret.dataset.doomX = glyph.left - edge.left;
+        caret.dataset.doomY = glyph.top - edge.top;
+        caret.dataset.doomCursor = 'hollow-end';
     }
 
     apply(op) {
@@ -554,7 +1850,8 @@ class NoteEditor {
         const structural = line || a.list_item !== b.list_item;
         if (!line && (!a.linespan || !b.linespan)) return this.collapse();
         for (const item of range.ct()) {
-            if (!NoteEditor.writable(item) || item.parent_block !== a.list_item.parent_block ||
+            const allowed = line ? NoteEditor.writableLine(item) : NoteEditor.writable(item);
+            if (!allowed || item.parent_block !== a.list_item.parent_block ||
                 (structural && (item.is_folded || item.firstChild() || item.re() !== a.list_item.re()))) {
                 // Do not leave a rejected selection for the next typed character to replace.
                 this.collapse();

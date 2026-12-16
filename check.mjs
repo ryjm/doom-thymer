@@ -4,8 +4,9 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const usage = `Usage: node check.mjs [--client FILE] [shortcuts.jsonc]
+const usage = `Usage: node check.mjs [--emacs] [--client FILE] [shortcuts.jsonc]
 Defaults to the adjacent shortcuts.jsonc and the public Thymer client.
+--emacs compares the plugin's command table with the running Doom instance in a temporary Org buffer.
 --client FILE reads a saved js/frontend/app-*.js instead of fetching it.`;
 const read = path => readFileSync(path, 'utf8');
 const warn = message => console.error(`warning: ${message}`);
@@ -153,7 +154,7 @@ function configuredBinds() {
     return binds;
 }
 
-function checkHyprland(bindings) {
+function checkHyprland(bindings, pluginKeys) {
     let binds;
     try {
         binds = liveBinds();
@@ -183,12 +184,87 @@ function checkHyprland(bindings) {
         const physical = key.includes('Shift+') && offset >= 0 ? key.slice(0, -1) + "`1234567890-=[];'\\,./"[offset] : key;
         if (reserved.has(physical)) error(`${where}: ${key} conflicts with Hyprland (${reserved.get(physical)})`);
     }
+    for (const [key, sequence] of pluginKeys) {
+        if (reserved.has(key)) error(`${sequence}: ${key} conflicts with Hyprland (${reserved.get(key)})`);
+    }
     console.log(`${bindings.size} custom chords; ${reserved.size} distinct Hyprland binds`);
+}
+
+function physicalKey(stroke) {
+    const parts = stroke.replace(/^<S-(f\d+)>$/, 'S-<$1>').split('-');
+    const key = parts.pop();
+    const names = { SPC: 'Space', RET: 'Enter', TAB: 'Tab', '<backtab>': 'Tab', '<return>': 'Enter',
+        '<up>': 'ArrowUp', '<down>': 'ArrowDown', '<left>': 'ArrowLeft', '<right>': 'ArrowRight', '<': ',', '>': '.' };
+    const shift = parts.includes('S') || /^[A-Z<>]$/.test(key) || key === '<backtab>';
+    const mask = (parts.includes('C') ? 4 : 0) | (parts.includes('M') ? 8 : 0) | Number(shift);
+    return chord(mask, names[key] ?? key.replace(/^<(f\d+)>$/, '$1').toUpperCase());
+}
+
+function checkEmacs() {
+    const source = read(new URL('plugin.js', import.meta.url));
+    const bindings = JSON.parse(source.match(/^const orgBindings = (\[[\s\S]*?\n\]);/m)[1]);
+    const chords = JSON.parse(source.match(/^const chordBindings = (\{[\s\S]*?\n\});/m)[1]);
+    const modes = { n: 'normal', i: 'insert', v: 'visual', e: 'emacs' };
+    const checks = [];
+    const groups = [];
+    const pluginKeys = new Map();
+    for (const [state, mode] of Object.entries(modes)) {
+        const keys = new Map();
+        for (const [states, command, ...sequences] of bindings) {
+            if (!states.includes(state)) continue;
+            for (let sequence of sequences) {
+                if (state === 'i' || state === 'e') {
+                    sequence = sequence.replace(/^SPC m /, 'M-SPC m ').replace(/^SPC /, 'C-c ');
+                }
+                if (keys.has(sequence)) error(`${mode}: duplicate sequence ${sequence}`);
+                for (const stroke of sequence.split(' ')) pluginKeys.set(physicalKey(stroke), sequence);
+                keys.set(sequence, command);
+                checks.push({ mode, sequence, command });
+            }
+        }
+        for (const sequence of keys.keys()) {
+            for (const match of sequence.matchAll(/ /g)) {
+                if (keys.has(sequence.slice(0, match.index))) error(`${mode}: shadowed sequence ${sequence}`);
+            }
+        }
+        for (const [pair, name] of Object.entries(chords)) {
+            const command = name.startsWith('avy-') && 'nv'.includes(state) ? `evil-${name}` : name;
+            for (const sequence of new Set([pair, pair[1] + pair[0]])) {
+                checks.push({ mode, sequence, command });
+                keys.set(`chord:${sequence}`, command);
+                for (const key of sequence) pluginKeys.set(physicalKey(key), sequence);
+            }
+        }
+        groups.push(`(${mode} ${[...keys.keys()].map(k => JSON.stringify(k)).join(' ')})`);
+    }
+    // Ask Evil to compose its minor-mode and buffer-local maps. Reading
+    // global-map or a literal map! form alone misses Org and Company overrides.
+    const expression = `(with-temp-buffer
+      (org-mode) (evil-local-mode 1)
+      (mapconcat (lambda (group)
+        (evil-change-state (car group))
+        (mapconcat (lambda (k)
+          (let* ((sequence (cond
+                    ((string-prefix-p "chord:" k) (vconcat '(key-chord) (substring k 6)))
+                    ((string-prefix-p ",, " k) (vconcat '(key-chord 44 44) (kbd (substring k 3))))
+                    (t (kbd k))))
+                 (binding (key-binding sequence)))
+            (cond ((keymapp binding) \"prefix\") ((symbolp binding) (symbol-name binding)) (t \"lambda\"))))
+          (cdr group) \" \"))
+        '(${groups.join(' ')}) \" \"))`;
+    const reply = execFileSync('emacsclient', ['--eval', expression], { encoding: 'utf8', timeout: 10000 });
+    const resolved = JSON.parse(reply).split(' ');
+    if (resolved.length !== checks.length) throw new Error('Incomplete keymap response from Emacs');
+    for (const [i, { mode, sequence, command }] of checks.entries()) {
+        if (resolved[i] !== command) error(`${mode}: ${sequence} resolves to ${resolved[i]}, expected ${command}`);
+    }
+    console.log(`${checks.length} Org key/state lookups across ${new Set(resolved).size} Emacs commands`);
+    return pluginKeys;
 }
 
 function main() {
     const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-        client: { type: 'string' }, help: { type: 'boolean', short: 'h' },
+        client: { type: 'string' }, emacs: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
     } });
     if (values.help) return console.log(usage);
     if (positionals.length > 1) throw new Error(usage);
@@ -201,7 +277,7 @@ function main() {
     } catch (e) {
         error(`Thymer actions and defaults unchecked: ${e.message}. Supply --client FILE with the public app bundle.`);
     }
-    checkHyprland(shortcuts.bindings);
+    checkHyprland(shortcuts.bindings, values.emacs ? checkEmacs() : []);
 }
 
 try {
