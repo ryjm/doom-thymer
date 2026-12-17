@@ -47,8 +47,12 @@ class Plugin extends AppPlugin {
                 this.activePanel = next;
             }
         });
+        this.searchObservers = new Map();
+        for (const panel of this.ui.getPanels()) this.watchSearch(panel);
+        this.closeHandler = this.events.on('panel.closed', ({ panel }) => this.stopWatchingSearch(panel.getId()));
         this.navigationHandler = this.events.on('panel.navigated', ({ panel }) => {
             if (panel.getId() === this.activePanel) this.reset();
+            this.watchSearch(panel);
         });
         const listen = (type, fn) => window.addEventListener(type, fn, {
             capture: true, signal: this.listeners.signal,
@@ -79,7 +83,40 @@ class Plugin extends AppPlugin {
         this.cancelInput();
         if (this.focusHandler) this.events.off(this.focusHandler);
         if (this.navigationHandler) this.events.off(this.navigationHandler);
+        if (this.closeHandler) this.events.off(this.closeHandler);
+        this.searchObservers?.forEach(({ observer }) => observer.disconnect());
         this.register = null;
+    }
+
+    stopWatchingSearch(id) {
+        this.searchObservers.get(id)?.observer.disconnect();
+        this.searchObservers.delete(id);
+    }
+
+    watchSearch(panel) {
+        const id = panel.getId();
+        const counter = panel.getType() === 'search_panel' && panel.getElement()?.querySelector('.search-panel-results-count');
+        if (counter && this.searchObservers.get(id)?.counter === counter) return;
+        this.stopWatchingSearch(id);
+        if (!counter) return;
+
+        // Results arrive while the query input still owns focus. Thymer reuses
+        // the list view, but replaces its virtual document for each result set.
+        const search = panel._getPanel?.().getBody().getPanelBodyComponent();
+        let previous;
+        const foldResults = () => {
+            const view = search?.listview;
+            const results = view?.container?.container_state;
+            if (!results || results === previous || view.universe.workspaceGuid !== this.getWorkspaceGuid()) return;
+            previous = results;
+            if (view.getItems().some(NoteEditor.isResultGroup)) {
+                view.action_handler.Es('', 'nav.foldContainer', new Event('search-results'));
+            }
+        };
+        const observer = new MutationObserver(foldResults);
+        observer.observe(counter, { attributes: true, attributeFilter: ['class'] });
+        this.searchObservers.set(id, { counter, observer });
+        foldResults();
     }
 
     cancelPending() {
@@ -125,7 +162,10 @@ class Plugin extends AppPlugin {
         this.keys = keys;
         const mode = this.state.mode === 'MARK' ? this.state.returnTo : this.state.mode;
         if (!keys) this.guide.hide();
-        else if (!this.jump) this.guide.update(keys, orgMaps[mode === 'LINE' ? 'VISUAL' : mode], this.view);
+        else if (!this.jump) {
+            const browseKeys = keys === 'z' ? searchFolds : browseMap;
+            this.guide.update(keys, this.readOnly ? browseKeys : orgMaps[mode === 'LINE' ? 'VISUAL' : mode], this.view);
+        }
         const label = keys ? `${this.state.mode} ${keys}` : this.state.mode;
         if (this.label !== label) this.status.setLabel(this.label = label);
     }
@@ -143,13 +183,20 @@ class Plugin extends AppPlugin {
     keydown(e) {
         if (this.dispatching || e.defaultPrevented || e.metaKey || e.isComposing || e.keyCode === 229 ||
             ['Alt', 'Shift', 'Control', 'Dead', 'Process', 'AltGraph'].includes(e.key) || e.getModifierState('AltGraph')) return;
-        if (e.target.id !== 'virtualinput-wrapper') return;
+        if (e.target.id !== 'virtualinput-wrapper') {
+            if (e.key === 'Escape' || (e.ctrlKey && (e.key === '[' || e.key === 'g'))) {
+                if (NoteEditor.enterResults(this, e)) this.consume(e);
+            }
+            return;
+        }
         try {
-            const view = NoteEditor.focusedView(this, e);
-            if (!view) return this.cancelPending();
-            if (this.view !== view) {
+            const focus = NoteEditor.focusedView(this, e);
+            if (!focus) return this.cancelPending();
+            const { view, readOnly } = focus;
+            if (this.view !== view || this.readOnly !== readOnly) {
                 this.reset();
                 this.view = view;
+                this.readOnly = readOnly;
             }
             this.dispatching = true;
             const key = (e.ctrlKey ? 'C-' : '') + (e.altKey ? 'M-' : '') +
@@ -184,7 +231,7 @@ class Plugin extends AppPlugin {
 
     releaseEdit(lead) {
         const { ed } = lead;
-        if (!ed.focused() || this.state.mode !== lead.mode || this.keys ||
+        if (!ed.focused() || !NoteEditor.editable(ed.view) || this.state.mode !== lead.mode || this.keys ||
             ed.view.selection.Y()?.list_item !== ed.item || ed.view.selection.Y().W() !== ed.col ||
             !ed.view.selection.nr() || ed.view.Ze()?.dropdown || ed.item.ki() !== ed.length) return;
         this.normal(ed, lead.key);
@@ -199,6 +246,9 @@ class Plugin extends AppPlugin {
             this.guide.root.scrollTop += this.guide.root.clientHeight * (key === 'PageUp' ? -1 : 1);
             return true;
         }
+        // Read-only rows can point to writable source notes. Never run the
+        // editing grammar, including delayed chords, against those rows.
+        if (this.readOnly) return this.browse(view, key, event);
         const lead = this.takeLead();
         if (lead) {
             const elapsed = event.timeStamp - lead.time;
@@ -314,6 +364,70 @@ class Plugin extends AppPlugin {
         const stack = undo ? history.redo : history.undo;
         stack.push(inverse);
         if (stack.length > 32) stack.shift();
+    }
+
+    browse(view, key, event) {
+        if (key === 'C-z') {
+            if (!event.repeat) this.toggle();
+            return true;
+        }
+        if (!this.commandMode) return false;
+        const caret = view.selection.Y();
+        if (!caret) return false;
+        const ed = new NoteEditor(view, caret, event);
+        const search = view.editorPanel;
+        const token = emacsKey(key);
+        const sequence = this.keys ? `${this.keys} ${token}` : token;
+        if (search.focusSearchResult && searchFolds.has(sequence)) {
+            const group = ed.resultGroup();
+            if (group) {
+                if (event.repeat) return true;
+                const command = searchFolds.get(sequence);
+                this.pending(command ? '' : sequence);
+                if (command) ed.foldGroup(group, command);
+                return true;
+            }
+        }
+        if (browseMap.has(sequence)) {
+            const command = browseMap.get(sequence);
+            if (!command) this.pending(sequence);
+            else {
+                this.pending('');
+                if (command === 'first line') ed.browseRows(0, 1);
+                else this.command(ed, command);
+            }
+            return true;
+        }
+        if (/^[1-9]\d*$/.test(this.keys + key)) {
+            this.pending(String(Math.min(1000, Number(this.keys + key))));
+            return true;
+        }
+        const prefix = this.keys;
+        if (prefix) this.pending('');
+        if (prefix && !/^\d+$/.test(prefix)) return true;
+        const count = Number(prefix) || 1;
+        switch (key) {
+            case 'j': case 'n': case 'C-n': ed.browseRows(count); break;
+            case 'k': case 'N': case 'C-p': ed.browseRows(-count); break;
+            case 'G': ed.browseRows(0, prefix ? count : Infinity); break;
+            case 'C-d': case 'C-u':
+                ed.browseRows(ed.pageLines(0.5) * (key === 'C-d' ? 1 : -1)); break;
+            case 'C-f': case 'C-v': case 'C-b': case 'M-v':
+                ed.browseRows(ed.pageLines(1) * (key === 'C-b' || key === 'M-v' ? -1 : 1)); break;
+            case 'C-y': case 'C-e':
+                ed.scrollLine(key === 'C-y' ? 'evil-scroll-line-up' : 'evil-scroll-line-down'); break;
+            case 'h': case 'l': case 'w': case 'b': case 'e': case '0': case '^': case '$':
+                if (caret.linespan) ed.motion(key, count, false);
+                break;
+            case '/': case 'i':
+                if (search.focusQueryInput) search.focusQueryInput();
+                else if (key === '/') ed.shortcut('s', { ctrlKey: true });
+                break;
+            default:
+                // Keep native result preview, open, Escape, menus and arrows.
+                return key.length === 1 && key !== ' ';
+        }
+        return true;
     }
 
     handle(view, key, e) {
@@ -843,8 +957,8 @@ function jumpTargets(view, kind, query = '') {
         const mid = (first + last) >>> 1;
         for (let i = mid; i < last; i++) {
             const item = items[i], line = item.$line;
-            if (!line?.isConnected || !scroll.contains(line) || !NoteEditor.writable(item) ||
-                !item.Se() || !item.linespans.length) continue;
+            if (!line?.isConnected || !scroll.contains(line) || !NoteEditor.navigable(item) ||
+                !item.linespans.length) continue;
             const bounds = line.getBoundingClientRect();
             if (!bounds.height) continue;
             if (bounds.bottom > viewport.top) visit(first, mid);
@@ -1039,7 +1153,7 @@ class Jump {
         if (!ed.focused()) return;
         if (target.panel) return this.plugin.swap(ed, target.panel);
         const { item, col } = target;
-        if (!NoteEditor.writable(item) || !item.$line?.isConnected || col > item.ki()) return;
+        if (!NoteEditor.navigable(item) || !item.$line?.isConnected || col > item.ki()) return;
         const point = Math.max(0, Math.min(item.ki(), col + this.offset));
         const state = this.plugin.state;
         if (state.mode === 'VISUAL' || state.mode === 'LINE') {
@@ -1409,6 +1523,19 @@ for (const [state, map] of Object.entries(orgMaps)) {
     }
 }
 
+const searchFolds = new Map([
+    ['TAB', 'toggle group'], ['C-i', 'toggle group'], ['<backtab>', 'toggle all'],
+    ['z', null], ['z a', 'toggle group'], ['z c', 'fold group'], ['z o', 'unfold group'],
+    ['z M', 'fold all'], ['z R', 'unfold all'],
+]);
+
+const browseMap = new Map([['g', null], ['g g', 'first line'], ['g s', null], ['C-w', null]]);
+for (const [sequence, command] of orgMaps.NORMAL) {
+    if (jumps[command] || /^evil-window-(left|right|up|down|next|prev|mru)$/.test(command)) {
+        if (!sequence.startsWith('SPC ')) browseMap.set(sequence, command);
+    }
+}
+
 const editorActions = {
     'org-metaleft': 'editor.dedent', 'org-metaright': 'editor.indent',
     'org-promote-subtree': 'editor.dedentTree', 'org-demote-subtree': 'editor.indentTree',
@@ -1451,17 +1578,36 @@ const markMotions = {
 // Only this adapter accesses Thymer's private virtual editor. Text offsets are graphemes,
 // not DOM or JS string offsets. Keep mutations in the editor's own undo history.
 class NoteEditor {
+    static enterResults(plugin, event) {
+        const field = event.target;
+        if (field !== document.activeElement || !field.matches?.('.search-panel .query-input--field') ||
+            document.body.matches('.is-cmdpal-open, .is-modal-open, .is-ac-menu-open')) return false;
+        const panel = plugin.ui.getActivePanel();
+        if (panel?.getType() !== 'search_panel' || !panel.getElement()?.contains(field)) return false;
+        // Use the query control's own first-result behavior (including empty searches).
+        field.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+        return document.activeElement?.id === 'virtualinput-wrapper';
+    }
+
+    static editable(view) {
+        return view.container?.xt?.() && !view.options?.disableTextEditing && typeof view.lo === 'function';
+    }
+
     static focusedView(plugin, event) {
         const input = globalThis.g_virtual_input;
         const view = input?.view;
         if (!view || input.is_composing || input.edit_context || input.$textarea !== event.composedPath()[0] ||
-            document.activeElement !== input.$wrapper || view.universe?.workspaceGuid !== plugin.getWorkspaceGuid() ||
-            !view.co?.() || !view.container?.xt?.() || view.Ze?.()?.dropdown ||
-            typeof view.action_handler?.Es !== 'function' || typeof view.lo !== 'function' ||
-            plugin.ui.getActivePanel()?.getType() !== 'edit_panel' ||
+            document.activeElement !== input.$wrapper || !view.co?.() || view.Ze?.()?.dropdown ||
+            view.editorPanel?.searchResultDropdown || typeof view.action_handler?.Es !== 'function' ||
             document.body.classList.contains('is-cmdpal-open') ||
             document.querySelector('.modal-dialog:not(.hidden), .cmdpal--inline.active:not(.hidden)')) return null;
-        return view;
+        const panel = plugin.ui.getActivePanel();
+        const type = panel?.getType();
+        if (!['edit_panel', 'search_panel', 'version_panel', 'static_text_panel'].includes(type) ||
+            panel.getElement() !== view.editorPanel.node) return null;
+        // Help pages use a synthetic universe without a workspace.
+        if (type !== 'static_text_panel' && view.universe?.workspaceGuid !== plugin.getWorkspaceGuid()) return null;
+        return { view, readOnly: type !== 'edit_panel' || !this.editable(view) };
     }
 
     static atCaret(view, event, allowReference = false) {
@@ -1476,6 +1622,10 @@ class NoteEditor {
         for (let i = 0; i < count && globalThis.g_virtual_input?.view === view && view.co(); i++) {
             view.action_handler.Es('', action, event);
         }
+    }
+
+    static navigable(item) {
+        return item?.O?.() && item.Se() && (!NoteEditor.editable(item.listview) || NoteEditor.writable(item));
     }
 
     static writableLine(item) {
@@ -1556,7 +1706,7 @@ class NoteEditor {
     }
 
     goItem(item, col = 0) {
-        if (NoteEditor.writable(item) && item.Se()) this.select(item.P(col));
+        if (NoteEditor.navigable(item)) this.select(item.P(col));
     }
 
     outline(key) {
@@ -1602,10 +1752,61 @@ class NoteEditor {
         return true;
     }
 
-    scroll(fraction) {
+    pageLines(fraction) {
         const height = this.item.$node?.getBoundingClientRect().height || 24;
-        const count = Math.max(1, Math.round(this.view.$scroll_container.clientHeight * Math.abs(fraction) / height));
-        NoteEditor.vertical(this.view, this.event, fraction > 0 ? 'j' : 'k', Math.min(100, count));
+        return Math.max(1, Math.round(this.view.$scroll_container.clientHeight * Math.abs(fraction) / height));
+    }
+
+    static isResultGroup(item) {
+        return item?.state.is_virtual && item.state.type === 'heading' && item.firstChild();
+    }
+
+    resultGroup() {
+        // Flat results are references too, but have no virtual heading parent.
+        const group = this.item.state.type === 'heading' ? this.item : this.item.me();
+        return NoteEditor.isResultGroup(group) ? group : null;
+    }
+
+    foldGroup(group, command) {
+        // Thymer moves to the first result on every container fold. Keep the
+        // current match when it stays visible, otherwise land on its heading.
+        if (command.endsWith(' all')) {
+            if (command === 'fold all') this.action('nav.foldContainer');
+            else if (command === 'unfold all') this.action('nav.unfoldContainer');
+            else this.action('nav.toggleFoldContainer');
+            this.focusResult(group.is_folded ? group : this.item);
+            return;
+        }
+        if (command === 'fold group' && group.is_folded) return;
+        if (command === 'unfold group' && !group.is_folded) return;
+
+        // Move off a match before hiding it, keeping navigation and Peek in sync.
+        if (this.item !== group || !this.collapsed) this.focusResult(group);
+        this.action('nav.toggleFold');
+    }
+
+    focusResult(target) {
+        const panel = this.view.editorPanel;
+        panel.focusSearchResult(target);
+        if (panel._()?.hasNavigationPreview()) panel.previewSearchResult(target);
+    }
+
+    browseRows(delta, line) {
+        const panel = this.view.editorPanel;
+        if (!panel.focusSearchResult) {
+            if (line) this.buffer(line === Infinity, line === Infinity ? null : line);
+            else NoteEditor.vertical(this.view, this.event, delta > 0 ? 'j' : 'k', Math.abs(delta));
+            return;
+        }
+        // A wrapped match is one result. Keep Peek following the focused row.
+        const rows = this.view.getItems().filter(item => item.O() && panel.getSearchResultGuid(item));
+        if (!rows.length) return;
+        const index = line ? line - 1 : rows.indexOf(this.item) + delta;
+        this.focusResult(rows[Math.max(0, Math.min(rows.length - 1, index))]);
+    }
+
+    scroll(fraction) {
+        NoteEditor.vertical(this.view, this.event, fraction > 0 ? 'j' : 'k', Math.min(100, this.pageLines(fraction)));
     }
 
     scrollLine(command) {
@@ -1701,7 +1902,7 @@ class NoteEditor {
     buffer(bottom, number, extend = false) {
         // Native docStart/docEnd stop at the current line or section on the first press.
         const items = this.item.parent_container.getItems();
-        const visible = item => NoteEditor.writable(item) && item.Se();
+        const visible = NoteEditor.navigable;
         let target;
         if (number) {
             for (const item of items) {
