@@ -509,6 +509,11 @@ class Plugin extends AppPlugin {
             case 'org-capture': case 'org-roam-capture':
                 if (ed.collapsed) ed.shortcut('N', { ctrlKey: true, shiftKey: true });
                 return;
+            case 'thymer/promote-selection':
+                if (!ed.promoteSelection()) {
+                    this.ui.addToaster({ title: 'Select text within one line', autoDestroyTime: 2500 });
+                }
+                return;
             case 'org-roam-node-insert': return ed.menu('link_to');
             case 'org-roam-buffer-toggle': return ed.backlinks();
             case 'org-todo': return ed.menu('flag');
@@ -1078,6 +1083,7 @@ class PrefixDisplay {
 
     static #labels = {
         'evil-avy-goto-char-2': 'two characters', 'evil-avy-goto-char-timer': 'type to jump',
+        'thymer/promote-selection': 'promote to page',
         'winner-undo': 'undo layout', 'balance-windows': 'balance panels', 'evil-window-exchange': 'swap panels',
         '+org/goto-visible': 'heading', 'helm-M-x': 'commands', 'org-roam-node-insert': 'link to page', 'org-roam-buffer-toggle': 'backlinks',
         'org-todo': 'task status', 'org-toggle-item': 'toggle bullet', 'org-ctrl-c-ctrl-c': 'toggle task',
@@ -1345,6 +1351,7 @@ const orgBindings = [
     ["nv", "org-agenda", "C-c a"],
     ["nv", "org-iswitchb", "C-c b"],
     ["nvie", "org-capture", "SPC n n", "C-M-r"],
+    ["nvie", "thymer/promote-selection", "SPC n p"],
     ["nvie", "org-roam-capture", "SPC j n", "SPC n r n"],
     ["nvie", "org-roam-node-find", "SPC n r f", "SPC m m f"],
     ["nvie", "org-roam-node-insert", "SPC n r i", "SPC m m i", "SPC m m I"],
@@ -1416,7 +1423,7 @@ const editorActions = {
     '+org/show-next-fold-level': 'nav.unfoldCascade',
 };
 const once = new Set(['evil-quit', 'kill-current-buffer', '+workspace/close-window-or-workspace',
-    'org-capture', 'org-roam-capture', 'org-cycle', 'org-todo', 'org-toggle-checkbox', 'crux-duplicate-current-line-or-region']);
+    'org-capture', 'org-roam-capture', 'thymer/promote-selection', 'org-cycle', 'org-todo', 'org-toggle-checkbox', 'crux-duplicate-current-line-or-region']);
 const pairs = {
     j: ['[[', ']]'], '(': ['(', ')'], ')': ['( ', ' )'], '[': ['[', ']'], ']': ['[ ', ' ]'],
     '{': ['{', '}'], '}': ['{ ', ' }'], '<': ['<', '>'], '>': ['< ', ' >'],
@@ -1502,6 +1509,16 @@ class NoteEditor {
             if (node.node?.classList.contains('panels-grid')) return node;
         }
         return null;
+    }
+
+    promoteSelection() {
+        // The global new-page shortcut creates a blank page if the selection
+        // isn't usable. Open just its selection picker, never that fallback.
+        const selection = this.view.selection;
+        const title = selection.we().So()?.trim();
+        if (!title) return false;
+        this.item.Bt('new_in_collection', selection.Y(), { newItemTitle: title, forceOwnInput: true });
+        return true;
     }
 
     menu(category) {

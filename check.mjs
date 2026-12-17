@@ -219,7 +219,8 @@ function checkEmacs() {
                 if (keys.has(sequence)) error(`${mode}: duplicate sequence ${sequence}`);
                 for (const stroke of sequence.split(' ')) pluginKeys.set(physicalKey(stroke), sequence);
                 keys.set(sequence, command);
-                checks.push({ mode, sequence, command });
+                // Thymer-only shortcuts must remain unbound in Doom.
+                checks.push({ mode, sequence, command: command.startsWith('thymer/') ? 'nil' : command });
             }
         }
         for (const sequence of keys.keys()) {
@@ -258,7 +259,8 @@ function checkEmacs() {
     for (const [i, { mode, sequence, command }] of checks.entries()) {
         if (resolved[i] !== command) error(`${mode}: ${sequence} resolves to ${resolved[i]}, expected ${command}`);
     }
-    console.log(`${checks.length} Org key/state lookups across ${new Set(resolved).size} Emacs commands`);
+    const local = checks.filter(check => check.command === 'nil').length;
+    console.log(`${checks.length - local} Org key/state lookups; ${local} Thymer-only collision checks`);
     return pluginKeys;
 }
 
