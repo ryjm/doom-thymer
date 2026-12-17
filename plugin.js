@@ -271,9 +271,9 @@ class Plugin extends AppPlugin {
         const mode = this.state.mode;
         if (!ed || (!this.commandMode && !ed.collapsed)) return this.handle(view, key, event);
         const first = { key, time: event.timeStamp, ed, mode, head: this.state.head };
-        // Paste and delete cannot be speculatively executed. Other first keys
-        // move immediately or type normally, even if the user changes focus.
-        if ((mode === 'NORMAL' && (key === 'p' || key === 'D')) || (first.head && key === 'd')) {
+        // Delete cannot be speculatively executed. Other first keys move
+        // immediately or type normally, even if the user changes focus.
+        if ((mode === 'NORMAL' && key === 'D') || (first.head && key === 'd')) {
             this.lead = first;
             first.timer = setTimeout(() => {
                 if (this.lead === first) this.releaseEdit(this.takeLead());
@@ -598,7 +598,6 @@ class Plugin extends AppPlugin {
             case 'winner-undo': return this.layout(ed, 'undo');
             case 'winner-redo': return this.layout(ed, 'redo');
             case 'balance-windows': return this.layout(ed, { type: 'balance' });
-            case 'ace-swap-window': return new Jump(this, ed, ['panel']).start();
             case 'switch-to-buffer-other-window': return this.otherBuffer();
             case 'crux-switch-to-previous-buffer': return this.windowCommand(ed, 'back');
             case 'ivy-switch-buffer': return ed.shortcut('P', { ctrlKey: true, shiftKey: true });
@@ -883,7 +882,7 @@ class Plugin extends AppPlugin {
 const chordBindings = {
     "jw": "avy-goto-word-1", "jl": "avy-goto-line", "jk": "avy-goto-char",
     "ji": "org-roam-node-insert", "jr": "org-roam-buffer-toggle",
-    "DD": "winner-redo", "pp": "ace-swap-window", "JJ": "crux-switch-to-previous-buffer",
+    "DD": "winner-redo", "JJ": "crux-switch-to-previous-buffer",
     "bf": "helm-buffers-list", "bg": "switch-to-buffer-other-window", "BB": "ivy-switch-buffer",
     "fj": "doom/window-enlargen", "dj": "balance-windows", ",,": "prefix"
 };
@@ -1000,7 +999,6 @@ class Jump {
     start() {
         this.plugin.pending('');
         this.plugin.jump = this;
-        if (this.kind === 'panel') return this.choose(this.panelTargets());
         if (!this.length) return this.search();
         this.prompt();
     }
@@ -1076,21 +1074,9 @@ class Jump {
         this.choose(targets);
     }
 
-    panelTargets() {
-        const active = this.plugin.ui.getActivePanel().getId();
-        const targets = [];
-        for (const panel of this.plugin.ui.getPanels()) {
-            if (panel.isSidebar() || panel.getId() === active) continue;
-            const rect = panel.getElement()?.closest('.panel')?.getBoundingClientRect();
-            if (rect?.width > 0 && rect.left < innerWidth && rect.right > 0) targets.push({ panel, rect });
-        }
-        return targets;
-    }
-
     choose(targets) {
         if (!targets.length) return this.close();
-        if (this.kind === 'panel' && targets.length === 1) return this.accept(targets[0]);
-        this.plugin.pending(this.kind === 'panel' ? 'Swap panel' : 'Avy');
+        this.plugin.pending('Avy');
         const alphabet = 'asdfghjkl';
         let digits = 1;
         while (alphabet.length ** digits < targets.length) digits++;
@@ -1137,9 +1123,8 @@ class Jump {
             hint.textContent = crowded.has(target) ? label[0] : label;
             let left = rect.left;
             if (this.kind === 'line') left -= width + 5;
-            if (this.kind === 'panel') left += rect.width / 2;
             hint.style.cssText = `position:absolute;left:${Math.max(0, Math.min(left, innerWidth - width))}px;
-                top:${rect.top + (this.kind === 'panel' ? 24 : Math.max(0, (rect.height - 17) / 2))}px;
+                top:${rect.top + Math.max(0, (rect.height - 17) / 2)}px;
                 background:var(--text-hilite,#f3f6f0);color:var(--color-bg-900,#0c1715);
                 font:700 13px/17px var(--font-mono,monospace);padding:0 1px;border-radius:2px;`;
             hints.append(hint);
@@ -1151,7 +1136,6 @@ class Jump {
         this.close();
         const ed = this.editor;
         if (!ed.focused()) return;
-        if (target.panel) return this.plugin.swap(ed, target.panel);
         const { item, col } = target;
         if (!NoteEditor.navigable(item) || !item.$line?.isConnected || col > item.ki()) return;
         const point = Math.max(0, Math.min(item.ki(), col + this.offset));
