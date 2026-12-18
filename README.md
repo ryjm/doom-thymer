@@ -49,6 +49,20 @@ Pause after `Space`, `g s`, or `z` for the available keys. In Search, `Esc` move
 
 </details>
 
+### Collections
+
+Press `Esc` if the sidebar still has focus. Use `gt` and `gT` to switch views. Press `/` to filter and `Esc` to return to the results. `Space` previews a record. Follow it with `w` for panel commands, `;` for the command palette, or another `Space` for Jump To.
+
+| Keys | Action |
+| --- | --- |
+| `j` / `k`, `3j`, `gg` / `G` | Move down or up, skip three rows, or jump to the first or last item |
+| `h` / `l` | Move between table columns, board columns or gallery cards |
+| `jl`, `jk`, `jw` | Jump to a visible record, or narrow by a character or word initial in its title |
+| `o`, `i` | Open a record or edit a cell or card title |
+| `Tab`, `za`, `zc` / `zo`, `zM` / `zR` | Toggle a list group, close or open it, or fold or unfold all groups. `j` and `k` also reach collapsed groups. |
+
+In calendars, `h` and `l` move by day, `j` and `k` by week, and `Ctrl+d` and `Ctrl+u` by month. `t` returns to today. `o` opens the day's first record.
+
 ### Avy
 
 Press `j` and `l` within 100 ms, in either order. Type a highlighted label to jump to that line. Use `jk` followed by a character, or `jw` followed by a word initial, to narrow the targets. Sidebar jumps select a row without opening it.

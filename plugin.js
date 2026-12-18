@@ -29,6 +29,12 @@ class Plugin extends AppPlugin {
                 }
             }
 
+            :where(html[data-device="desktop"]) .overview-panel .collection-list-group-toggle:focus-visible,
+            :where(html[data-device="desktop"]) .panel.focused-component .calendar-day-cell.is-selected-day {
+                outline: 2px solid var(--color-primary-500);
+                outline-offset: -2px;
+            }
+
             [data-plugin="doom-thymer"][data-doom-avy] {
                 --avy-paper: var(--panel-bg-color, var(--color-bg-900));
                 --avy-accent: var(--color-primary-500, var(--link-color));
@@ -274,25 +280,33 @@ class EditingSession {
             if (e.altKey && !e.ctrlKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
         }
         const inEditor = e.target.id === 'virtualinput-wrapper';
-        const component = !inEditor && this.commandMode && globalThis.g_focusedComponent;
-        const navigation = component && (e.target === document.body || e.target === component.node) &&
+        const component = !inEditor && globalThis.g_focusedComponent;
+        const groupButton = e.target.matches?.('.id--collection-list-group-toggle');
+        const navigation = component && (e.target === document.body || e.target === component.node || groupButton) &&
             !document.body.matches('.is-cmdpal-open, .is-modal-open, .is-ac-menu-open');
-        const sidebar = navigation && component.node?.matches('.sidebar.focused-component') &&
+        const sidebar = navigation && this.commandMode && component.node?.matches('.sidebar.focused-component') &&
             component.getActiveWorkspaceGuid() === this.workspaceGuid && !component.isCollapsed();
         if (this.jump?.side && (!sidebar || this.jump.side !== component)) this.jump.close();
-        const overview = navigation && component.node?.closest('.overview-panel') &&
-            this.ui.getActivePanel()?.getElement()?.contains(component.node);
-        if (!inEditor && !sidebar && !overview &&
+        const collection = navigation && !sidebar && collectionView(component, this.workspaceGuid);
+        if (this.jump?.collection && this.jump.collection !== collection) this.jump.close();
+        if (!inEditor && !sidebar && !collection &&
             !(this.commandMode && e.target === document.activeElement && e.target.matches?.(backlinkControls))) {
             if (e.key === 'Escape' || (e.ctrlKey && (e.key === '[' || e.key === 'g'))) {
+                if (e.target.matches?.('.query-input--field.is-collection-filter') &&
+                    component?.parent?.recordsView?.options.plugin.workspaceGuid === this.workspaceGuid &&
+                    !component.autocomplete && !document.body.matches('.is-modal-open, .is-cmdpal-open')) {
+                    component.parent.focusResults();
+                    this.consume(e);
+                    return;
+                }
                 if (NoteEditor.enterResults(this, e)) this.consume(e);
             }
             return;
         }
         try {
             const key = editorKey(e, this.mac);
-            if (overview) {
-                if (this.windowKey(key, component)) this.consume(e);
+            if (collection) {
+                if (this.collectionKey(collection, key, e)) this.consume(e);
                 return;
             }
             if (!inEditor) {
@@ -346,6 +360,117 @@ class EditingSession {
             if (command) this.windowCommand(null, command.slice(12));
         }
         return true;
+    }
+
+    collectionKey(view, key, event) {
+        if (key === 'C-z') {
+            if (!event.repeat) this.toggle();
+            return true;
+        }
+        if (!this.commandMode) return false;
+        if (this.view) this.reset();
+        if (this.jump) {
+            this.jump.input(key, event.repeat);
+            return true;
+        }
+        const type = view.options.viewConfig.type;
+        const lead = this.takeLead();
+        if (lead?.collection === view) {
+            const jump = jumps[chordKeys.get(lead.key + key)];
+            if (jump && !event.repeat && event.timeStamp - lead.time <= chordDelay) {
+                new CollectionJump(this, view, jump).start();
+                return true;
+            }
+            moveCollection(view, lead.key, 1);
+        }
+        if (!collectionTypes.has(type)) return this.windowKey(key, view);
+        const token = emacsKey(key);
+        let prefix = this.keys;
+        // Preserve native Peek unless the next key completes a leader binding.
+        if (this.peekSource === view && collectionMap.has(`SPC ${token}`)) {
+            // A fast second key can arrive while Thymer is still resolving
+            // the preview URL. Cancel that request even if no panel exists yet.
+            if (!view.dismissRecordPreview()) view._()?.dismissNavigationPreview();
+            prefix = 'SPC';
+        }
+        this.peekSource = null;
+        if (!prefix && key === ' ') {
+            this.peekSource = view;
+            return !!event.target.dataset.groupKey;
+        }
+        if (!prefix && !event.repeat && avyStarts.has(key) && !lead && type !== 'calendar') {
+            // Moving even one cell can change the visible page or the Peek
+            // target. Resolve the chord before asking Thymer to move.
+            const first = this.lead = { collection: view, key, time: event.timeStamp };
+            first.timer = setTimeout(() => {
+                if (this.lead !== first) return;
+                this.takeLead();
+                if (view.node.isConnected && document.activeElement === event.target &&
+                    !document.body.matches('.is-cmdpal-open, .is-modal-open, .is-ac-menu-open') &&
+                    collectionView(globalThis.g_focusedComponent, this.workspaceGuid) === view) {
+                    moveCollection(view, key, 1);
+                }
+            }, chordDelay);
+            return true;
+        }
+        if (/^[1-9]\d*$/.test(prefix + key)) {
+            this.pending(String(Math.min(1000, Number(prefix + key))), collectionMap);
+            return true;
+        }
+        const count = Number(prefix);
+        const sequence = prefix && !count ? `${prefix} ${token}` : token;
+        const command = collectionMap.get(sequence);
+        if (command === null) {
+            if (!event.repeat) this.pending(sequence, collectionMap);
+            return true;
+        }
+        if (prefix) this.pending('');
+        if (sequence === 'g t' || sequence === 'g T') {
+            const bar = view.toolbar;
+            const views = bar._getSwitcherViews();
+            const index = views.findIndex(v => v.id === bar.getViewId());
+            if (index >= 0 && views.length > 1) {
+                const step = sequence === 'g t' ? 1 : -1;
+                bar._navigateToView(views.at((index + step) % views.length).id);
+            }
+            return true;
+        }
+        if (jumps[command]) {
+            if (type !== 'calendar') new CollectionJump(this, view, jumps[command]).start();
+            return true;
+        }
+        if (groupFolds.has(sequence)) {
+            if (view.listGroupField && !event.repeat) foldCollection(view, command);
+            return !!view.listGroupField || !!prefix;
+        }
+        if (command && sequence !== 'g g') {
+            if (!event.repeat) this.command({ event }, command);
+            return true;
+        }
+        if (prefix && !count && !command) return true;
+        if (key === '/') {
+            view.focusCollectionSearch();
+            return true;
+        }
+        if (key === 'o' || (type === 'calendar' && key === 'Enter')) {
+            const record = type === 'calendar'
+                ? view.getEventsForDay(view.cachedEventsInView ?? [], view.selectedDateStr)[0]?.item
+                : view.getSelectedRecord();
+            if (record && !event.repeat && !view.commitRecordPreview()) view.openThisPanel(record.guid);
+            return true;
+        }
+        if (key === 'i' && type !== 'calendar') {
+            if (!event.repeat && view.getSelectedRecord()) {
+                if (type === 'table' && view.focusState.fieldId === view.getOptionsColumnField().id) {
+                    const title = view.columnFields.get('title');
+                    if (title) view.startFocus(view.focusState.row, title);
+                    else return true;
+                }
+                collectionKeypress(view, type === 'table' ? 'Enter' : 'F2');
+            }
+            return true;
+        }
+        return moveCollection(view, sequence, count || 1);
     }
 
     sidebarKey(side, key, event) {
@@ -1479,6 +1604,48 @@ class SidebarJump extends Jump {
     }
 }
 
+class CollectionJump extends Jump {
+    constructor(plugin, view, spec) {
+        super(plugin, view._().getVerticalScrollNode(), spec);
+        this.collection = view;
+    }
+
+    search() {
+        clearTimeout(this.timer);
+        const view = this.collection;
+        if (collectionView(globalThis.g_focusedComponent, this.plugin.workspaceGuid) !== view) return this.close();
+        const bounds = this.scroll.getBoundingClientRect();
+        const origin = view.getSelectedRecord()?.guid;
+        const word = this.kind === 'word' ? '(?<![\\p{L}\\p{N}_])' : '';
+        const pattern = this.query && new RegExp(word + RegExp.escape(this.query), this.query === this.query.toLowerCase() ? 'iu' : 'u');
+        const targets = [];
+        const nodes = view.node.querySelectorAll(collectionCards);
+        const index = this.direction ? Array.prototype.findIndex.call(nodes, n => n.dataset.guid === origin) : -1;
+        for (const [i, node] of nodes.entries()) {
+            if (this.direction && index >= 0 && (i - index) * this.direction <= 0) continue;
+            const rect = node.getBoundingClientRect();
+            if (rect.width < 16 || rect.height < 16 || rect.top < bounds.top || rect.top + 18 > bounds.bottom ||
+                rect.left < bounds.left || rect.left + 18 > bounds.right) continue;
+            const guid = node.dataset.guid;
+            if (pattern) {
+                const record = view.cachedAllItems?.get(guid);
+                if (!record || !pattern.test(view.plugin.getPropertyValue(record, 'title')?.[1] ?? '')) continue;
+            }
+            targets.push({ guid, node, rect: new DOMRect(rect.left + 26, rect.top + 4, 0, 18) });
+        }
+        if (this.direction < 0) targets.reverse();
+        this.choose(targets, this.scroll, true);
+    }
+
+    accept({ guid, node }) {
+        this.close();
+        const view = this.collection;
+        if (!node.isConnected || node.dataset.guid !== guid ||
+            collectionView(globalThis.g_focusedComponent, this.plugin.workspaceGuid) !== view) return;
+        focusCollectionRecord(view, node);
+    }
+}
+
 class JumpHints {
     constructor(scroll, gutter) {
         this.gutter = gutter;
@@ -1960,6 +2127,196 @@ for (const [sequence, command] of orgMaps.NORMAL) {
         browseMap.set(sequence, command);
         sidebarMap.set(sequence, command);
     }
+}
+
+const collectionTypes = new Set(['list', 'table', 'board', 'gallery', 'calendar']);
+const collectionCards = '.collection-list-card[data-guid], .gallery-view-card[data-guid], .board-card[data-guid], .table-view-row[data-guid]';
+const collectionMap = new Map([...browseMap, ...groupFolds, ...windowMoves,
+    ['g g', 'first record'], ['g t', 'next view'], ['g T', 'previous view'],
+]);
+// Only reuse commands that don't need a note selection or an editor view.
+const collectionCommands = new Set([
+    'helm-M-x', 'helm-buffers-list', '+helm/workspace-mini', 'helm-find-files', '+helm/projectile-find-file',
+    '+default/find-in-notes', '+default/search-project', '+default/search-buffer', 'swiper',
+    'previous-buffer', 'next-buffer', 'better-jumper-jump-backward', 'evil-switch-to-windows-last-buffer',
+    'evil-window-top-left', 'evil-window-bottom-right', 'evil-window-vsplit', 'evil-window-split',
+    'ace-window', 'evil-quit', '+workspace/close-window-or-workspace', 'kill-current-buffer',
+]);
+for (const [sequence, command] of orgMaps.NORMAL) {
+    if (!collectionCommands.has(command) || sequence.startsWith('C-x ')) continue;
+    const split = sequence.lastIndexOf(' ');
+    if (split > 0) collectionMap.set(sequence.slice(0, split), null);
+    collectionMap.set(sequence, command);
+}
+
+function collectionView(component, workspace) {
+    const panel = component?._?.();
+    const overview = panel?.getBody?.()?.getPanelBodyComponent?.();
+    const view = overview?.view?.viewClass;
+    if (!view || overview.workspaceGuid !== workspace ||
+        (component !== view && component !== view.boardsView && component !== panel)) return null;
+    // In native move mode an arrow writes a new order. Only translate keys
+    // while browsing, never while dragging, moving or editing a property.
+    const nav = view.boardsView ?? view;
+    const body = nav.getFocusedColumn?.() ?? view;
+    if (nav.inMoveMode || view.focusState?.isEditing || body.editingCardFieldId ||
+        body.inPropertyMode || body.sortable?.state === 'dragging' || view.inDragRow?.dragging) return null;
+    return view;
+}
+
+function collectionKeypress(view, key) {
+    const nav = view.boardsView ?? view;
+    nav.onKeyboardNavigation(new KeyboardEvent('keydown', { key, code: key, cancelable: true }));
+}
+
+function focusCollectionRecord(view, node) {
+    document.activeElement.closest('.id--collection-list-group-toggle')?.blur();
+    const cell = node.querySelector('.is-title-cell') ?? node.querySelector('.table-view-cell');
+    view.focusRecordFromContextMenu(node.dataset.guid, cell ?? node);
+    view.openFocusedRecordOtherPanelAfterNavigation(node.dataset.guid);
+}
+
+function focusGroup(view, button) {
+    // Otherwise a refresh restores the previously selected card over the header.
+    if (view.focusedCardGuid) {
+        view.stopFocus();
+        view._().updateNavigationExtraState({ positions: [] });
+    }
+    button.focus({ preventScroll: true });
+    button.scrollIntoView({ block: 'nearest' });
+}
+
+function foldCollection(view, command) {
+    const buttons = Array.from(view.node.querySelectorAll('.id--collection-list-group-toggle'));
+    if (!buttons.length) return;
+    const row = view.getSelectedRecord();
+    const key = document.activeElement.dataset.groupKey ?? (row && view.getListGroup(row).key);
+    const target = buttons.find(button => button.dataset.groupKey === key) ?? buttons[0];
+    const collapsed = button => view.listCollapsedGroupKeys.has(button.dataset.groupKey);
+    const all = command.endsWith(' all');
+    const fold = command.startsWith('toggle') ? (all ? buttons.some(b => !collapsed(b)) : !collapsed(target)) :
+        command.startsWith('fold');
+    const changes = (all ? buttons : [target]).filter(button => collapsed(button) !== fold);
+    if (!changes.length) return;
+    const keepFocus = fold || !row || document.activeElement === target;
+    if (keepFocus) focusGroup(view, target);
+    for (const button of changes) button.click();
+    // Thymer moves the existing heading with insertBefore during its next
+    // layout. That blurs the button even though the group still exists.
+    if (keepFocus) requestAnimationFrame(() => {
+        if (target.isConnected && globalThis.g_focusedComponent === view &&
+            document.activeElement === document.body && !view.focusedCardGuid) focusGroup(view, target);
+    });
+}
+
+function moveCollection(view, key, count) {
+    const type = view.options.viewConfig.type;
+    if (type === 'calendar') return moveCalendar(view, key, count);
+    if (view.listGroupField && (key === 'h' || key === 'l')) {
+        foldCollection(view, key === 'h' ? 'fold group' : 'unfold group');
+        return true;
+    }
+    let dx = 0, dy = 0;
+    switch (key) {
+        case 'h': case 'b': dx = -count; break;
+        case 'l': case 'w': dx = count; break;
+        case 'j': case 'C-n': dy = count; break;
+        case 'k': case 'C-p': dy = -count; break;
+        case 'g g': dy = -Infinity; break;
+        case 'G': dy = Infinity; break;
+        case '0': case '$':
+            collectionKeypress(view, key === '0' ? 'Home' : 'End');
+            return true;
+        case 'C-d': case 'C-u': case 'C-f': case 'C-b': {
+            const row = view.node.querySelector(collectionCards);
+            const page = view._().getVerticalScrollNode().clientHeight / (row?.offsetHeight || 32);
+            const lines = Math.max(1, Math.floor(page / (key === 'C-d' || key === 'C-u' ? 2 : 1)));
+            dy = key === 'C-u' || key === 'C-b' ? -lines : lines;
+            break;
+        }
+        default: return false;
+    }
+    if (type === 'table') {
+        const { row, fieldId } = view.focusState;
+        const rows = view.cachedRowItemsInViewBeforePagination;
+        if (!rows.length) return true;
+        const field = fieldId ?? (view.columnFields.has('title') ? 'title' : view.columnFields.keys().next().value);
+        if (!row && Number.isFinite(dy)) dy = dy < 0 ? rows.length + dy : Math.max(0, dy - 1);
+        const cell = view.getCellCoords(field, row ?? rows[0], row ? dx : 0, dy, false);
+        if (cell) {
+            view.pagination.setPaginationDetails(null, null, cell.paginationPage);
+            view.startFocus(cell.row, cell.field);
+            view.openFocusedRecordOtherPanelAfterNavigation(cell.row.guid);
+        }
+        return true;
+    }
+    // A collapsed group has no card for Thymer's arrow handler to land on.
+    if (type === 'list' && dy && (view.listCollapsedGroupKeys.size || document.activeElement.dataset.groupKey)) {
+        const current = document.activeElement.closest('.collection-list-group') ?? view.cachedCardNodes.get(view.focusedCardGuid);
+        const rows = [...view.node.querySelectorAll('.collection-list-group, .collection-list-card')]
+            .filter(n => n.dataset.guid || n.classList.contains('is-collapsed') ||
+                (n === current && Number.isFinite(dy)));
+        const next = rows[Math.max(0, Math.min(rows.length - 1, rows.indexOf(current) + dy))];
+        if (next?.dataset.guid) focusCollectionRecord(view, next);
+        else if (next) focusGroup(view, next.querySelector('button'));
+        return true;
+    }
+    if (type === 'list' && dy && view.pagination.nrAvailablePages <= 1) {
+        const ids = view.prevCardGuids;
+        const index = ids.indexOf(view.focusedCardGuid);
+        const next = Math.max(0, Math.min(ids.length - 1, index + dy));
+        const node = view.cachedCardNodes.get(ids[next]);
+        if (node) focusCollectionRecord(view, node);
+        return true;
+    }
+    if (!Number.isFinite(dy)) {
+        if (type === 'board' && !view.getSelectedRecord()) collectionKeypress(view, 'ArrowDown');
+        collectionKeypress(view, dy < 0 ? 'Home' : 'End');
+        return true;
+    }
+    const direction = dx ? (dx < 0 ? 'Left' : 'Right') : (dy < 0 ? 'Up' : 'Down');
+    for (let i = 0; i < Math.abs(dx || dy); i++) {
+        if (dy < 0 && view.focusedCardGuid && view.focusedCardGuid === view.prevCardGuids?.[0] &&
+            !view.pagination.currentPageNr) break;
+        const before = view.getSelectedRecord()?.guid;
+        collectionKeypress(view, `Arrow${direction}`);
+        if (view.getSelectedRecord()?.guid === before || document.activeElement.matches('input, textarea')) break;
+    }
+    return true;
+}
+
+function moveCalendar(view, key, count) {
+    if (!view.dateProperty) return false;
+    const [year, month, day] = view.selectedDateStr.split('-').map(Number);
+    let next = day;
+    switch (key) {
+        case 'h': next -= count; break;
+        case 'l': next += count; break;
+        case 'j': case 'C-n': next += 7 * count; break;
+        case 'k': case 'C-p': next -= 7 * count; break;
+        case 'g g': next = 1; break;
+        case 'G': next = new Date(year, month, 0).getDate(); break;
+        case 'C-d': case 'C-u':
+            // Thymer uses setMonth, which would carry January 31 into March.
+            view.currentDate.setDate(1);
+            view.changeMonth(key === 'C-d' ? count : -count);
+            return true;
+        case 't': view.goToToday(); return true;
+        default: return false;
+    }
+    const date = new Date(year, month - 1, next);
+    const pad = n => String(n).padStart(2, '0');
+    view.selectedDateStr = `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+    if (next !== date.getDate()) {
+        view.currentDate = new Date(date.getFullYear(), date.getMonth(), 1);
+        view.bustCachedEventsInView();
+        view.refresh();
+    } else {
+        view.updateSelectedDay();
+        view.renderNarrowCalendarDetails(view.cachedEventsInView ?? []);
+        view.node.querySelector('.is-selected-day')?.scrollIntoView({ block: 'nearest' });
+    }
+    return true;
 }
 
 function sidebarRows(side) {
