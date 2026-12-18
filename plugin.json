@@ -1,6 +1,6 @@
 {
   "ver": 1,
-  "name": "Doom Editing",
+  "name": "doom-thymer",
   "icon": "ti-keyboard",
   "description": "Doom-style modal editing, Emacs shortcuts and Avy jumps for Thymer Desktop."
 }

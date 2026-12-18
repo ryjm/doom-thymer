@@ -1,15 +1,15 @@
-# Doom Editing for Thymer
+# doom-thymer
 
 Vim motions, Emacs keys and Avy jumps for [Thymer Desktop](https://thymer.com/desktop) on Linux and macOS. No build step or Emacs installation required.
 
 ## Install once per workspace
 
-Open **Settings → Plugins → Manage Plugins → Global Plugins**. If **Doom Editing** is already enabled, sign into the same workspace on the other computer. The plugin syncs with the workspace.
+Open **Settings → Plugins → Manage Plugins → Global Plugins**. If **doom-thymer** is already enabled, sign into the same workspace on the other computer. The plugin syncs with the workspace.
 
 Otherwise, a workspace admin can install it for everyone:
 
 - **From source:** choose **Add plugin → Create a plugin**. Paste [plugin.json](plugin.json) into **Configuration** and [plugin.js](plugin.js) into **Custom Code**. Leave **Custom CSS** empty. Choose **Preview**, then **Save**. To update, replace the code in that plugin.
-- **From a public URL:** choose **Add plugin → Install from URL** and paste `https://github.com/ryjm/thymer-doom-editing`. Review the code before installing. Use **Check for updates** for later versions. Private repositories require the source method.
+- **From a public URL:** choose **Add plugin → Install from URL** and paste `https://github.com/ryjm/doom-thymer`. Review the code before installing. Use **Check for updates** for later versions. Private repositories require the source method.
 
 The optional [Linux keyboard profile](shortcuts.jsonc) changes app-wide shortcuts, including paste. Back up your shortcuts before applying it. Skip it on macOS.
 
@@ -39,7 +39,7 @@ Quick chords work while typing, too. `jj` leaves Insert mode. If a letter pair t
 
 ## Compatibility and checks
 
-The plugin uses Thymer's internal editor and sidebar APIs. If a desktop update breaks movement, turn off **Doom Editing** in **Global Plugins** and report the app version, OS, mode, and key sequence.
+The plugin uses Thymer's internal editor and sidebar APIs. If a desktop update breaks movement, turn off **doom-thymer** in **Global Plugins** and report the app version, OS, mode, and key sequence.
 
 Run `node check.mjs` with Node.js 22+ and `curl` to validate the package and Linux profile. `--emacs` compares bindings with a running Doom server. `--hyprland FILE` checks a Hyprland Nix file instead of the live session.
 

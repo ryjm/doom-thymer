@@ -31,7 +31,7 @@ class Plugin extends AppPlugin {
                 }
             }
 
-            [data-plugin="doom-editing"][data-doom-avy] {
+            [data-plugin="doom-thymer"][data-doom-avy] {
                 --avy-paper: var(--panel-bg-color, var(--color-bg-900));
                 --avy-accent: var(--color-primary-500, var(--link-color));
                 --avy-ink: light-dark(
@@ -271,7 +271,7 @@ class Plugin extends AppPlugin {
             this.cancelInput();
             this.consume(e);
             this.status.setLabel('Editing disabled');
-            console.error('Doom Editing:', error.message);
+            console.error('doom-thymer:', error.message);
         } finally {
             this.dispatching = false;
         }
@@ -1439,7 +1439,7 @@ class JumpHints {
     constructor(scroll, gutter) {
         this.gutter = gutter;
         const root = this.root = document.createElement('div');
-        root.dataset.plugin = 'doom-editing';
+        root.dataset.plugin = 'doom-thymer';
         root.dataset.doomAvy = '';
         root.setAttribute('aria-label', 'Jump targets');
 

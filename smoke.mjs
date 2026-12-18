@@ -146,7 +146,7 @@ async function smoke() {
     assert(installed.code === code, 'The installed plugin differs from this checkout. Sync or update it first.');
     const { collections } = await call('list_collections');
     const collection = resolve(collections, collectionName, 'collection').guid;
-    const { guid: record } = await call('create_record', { collection, title: `Doom Editing test ${randomUUID()}` });
+    const { guid: record } = await call('create_record', { collection, title: `${name} test ${randomUUID()}` });
     assert(record, 'Could not create the scratch note');
     try {
         return await testNote(call, installed, record);

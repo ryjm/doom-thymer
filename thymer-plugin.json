@@ -1,11 +1,11 @@
 {
-  "id": "ryjm.doom-editing",
-  "name": "Doom Editing",
+  "id": "ryjm.doom-thymer",
+  "name": "doom-thymer",
   "author": "ryjm",
   "version": "0.1.0",
   "type": "global",
   "description": "Doom-style modal editing, Emacs shortcuts and Avy jumps for Thymer Desktop.",
-  "homepage": "https://github.com/ryjm/thymer-doom-editing",
+  "homepage": "https://github.com/ryjm/doom-thymer",
   "files": {
     "config": "plugin.json",
     "js": "plugin.js"
