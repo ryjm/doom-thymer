@@ -109,7 +109,7 @@ class Plugin extends AppPlugin {
             if (!this.guide.root?.contains(event.target)) this.cancelPending();
         });
         listen('scroll', event => {
-            if (event.target === this.view?.$scroll_container) this.jump?.close();
+            if (event.target === this.jump?.scroll) this.jump.close();
         });
         listen('resize', () => {
             this.jump?.close();
@@ -234,6 +234,7 @@ class Plugin extends AppPlugin {
             !document.body.matches('.is-cmdpal-open, .is-modal-open, .is-ac-menu-open');
         const sidebar = navigation && component.node?.matches('.sidebar.focused-component') &&
             component.getActiveWorkspaceGuid() === this.getWorkspaceGuid() && !component.isCollapsed();
+        if (this.jump?.side && (!sidebar || this.jump.side !== component)) this.jump.close();
         const overview = navigation && component.node?.closest('.overview-panel') &&
             this.ui.getActivePanel()?.getElement()?.contains(component.node);
         if (!inEditor && !sidebar && !overview &&
@@ -306,6 +307,11 @@ class Plugin extends AppPlugin {
 
     sidebarKey(side, key, event) {
         if (this.view) this.reset();
+        if (this.jump) {
+            this.jump.input(key, event.repeat);
+            return true;
+        }
+        if (!this.keys && this.sidebarChord(side, key, event)) return true;
         if (/^[1-9]\d*$/.test(this.keys + key)) {
             this.pending(String(Math.min(1000, Number(this.keys + key))), sidebarMap);
             return true;
@@ -321,6 +327,10 @@ class Plugin extends AppPlugin {
         const prefix = this.keys;
         if (prefix) this.pending('');
         if (prefix && !count && !command) return true;
+        if (jumps[command]) {
+            new SidebarJump(this, side, jumps[command]).start();
+            return true;
+        }
         if (command === 'return to panel') {
             side.focusTargetPanel();
             return true;
@@ -345,6 +355,36 @@ class Plugin extends AppPlugin {
             return true;
         }
         return moveSidebar(side, sequence, count || 1);
+    }
+
+    sidebarChord(side, key, event) {
+        const lead = this.takeLead();
+        if (lead?.side === side) {
+            const elapsed = event.timeStamp - lead.time;
+            const jump = jumps[chordKeys.get(lead.key + key)];
+            if (jump && !event.repeat && elapsed >= 0 && elapsed <= chordDelay) {
+                const origin = side.cachedItemsInView[lead.guid];
+                if (origin && origin !== side.focusedItem) selectSidebarRow(side, origin);
+                new SidebarJump(this, side, jump).start();
+                return true;
+            }
+            if (lead.timer && key !== 'Escape' && key !== 'C-g') foldSidebar(side, 'l');
+            if (lead.key === key && elapsed <= 200) return false;
+        }
+        if (event.repeat || !avyStarts.has(key)) return false;
+        const first = this.lead = { side, key, time: event.timeStamp, guid: side.focusedItem?.guid };
+        // j/k can move immediately and be reversed. Expanding a folder on
+        // the first key of lj would change the set of visible destinations.
+        if (key === 'l') {
+            first.timer = setTimeout(() => {
+                if (this.lead !== first) return;
+                this.takeLead();
+                if (globalThis.g_focusedComponent === side && side.focusedItem?.guid === first.guid) {
+                    foldSidebar(side, 'l');
+                }
+            }, chordDelay);
+        }
+        return key === 'l' || key === 'w';
     }
 
     backlinkKey(key, event) {
@@ -414,7 +454,7 @@ class Plugin extends AppPlugin {
             const elapsed = event.timeStamp - lead.time;
             const escape = lead.mode === 'INSERT' && lead.key === 'j' && key === 'j';
             const command = escape ? 'evil-escape' : chordKeys.get(lead.key + key);
-            const delay = escape ? 150 : lead.key === key ? 200 : 100;
+            const delay = escape ? 150 : lead.key === key ? 200 : chordDelay;
             if (command && !event.repeat && elapsed >= 0 && elapsed <= delay && lead.ed.view === view &&
                 this.completeChord(lead, event, command)) return true;
             if (lead.timer && key !== 'Escape' && key !== 'C-g') {
@@ -447,7 +487,7 @@ class Plugin extends AppPlugin {
             this.lead = first;
             first.timer = setTimeout(() => {
                 if (this.lead === first) this.releaseLead(this.takeLead());
-            }, key === 'D' ? 200 : 100);
+            }, key === 'D' ? 200 : chordDelay);
             return true;
         }
         const handled = this.handle(view, key, event);
@@ -768,7 +808,7 @@ class Plugin extends AppPlugin {
     }
 
     command(ed, name) {
-        if (jumps[name]) return new Jump(this, ed, jumps[name]).start();
+        if (jumps[name]) return new EditorJump(this, ed, jumps[name]).start();
         if (name === 'evil-window-exchange') return this.windowCommand(ed, 'exchange');
         const action = editorActions[name];
         if (action) return ed.action(action);
@@ -1067,6 +1107,7 @@ class Plugin extends AppPlugin {
 }
 
 // Emacs key-chord matches both orders. jj belongs to evil-escape, not key-chord.
+const chordDelay = 100;
 const chordBindings = {
     "jw": "avy-goto-word-1", "jl": "avy-goto-line", "jk": "avy-goto-char",
     "ji": "org-roam-node-insert", "jr": "org-roam-buffer-toggle",
@@ -1178,9 +1219,9 @@ const jumps = {
 };
 
 class Jump {
-    constructor(plugin, ed, [kind, length = 0, direction = 0, offset = 0]) {
+    constructor(plugin, scroll, [kind, length = 0, direction = 0, offset = 0]) {
         this.plugin = plugin;
-        this.editor = ed;
+        this.scroll = scroll;
         this.kind = kind;
         this.length = length;
         this.direction = direction;
@@ -1228,6 +1269,39 @@ class Jump {
         if (this.length === 'timer' && this.query) this.timer = setTimeout(() => this.search(), 500);
     }
 
+    choose(targets, viewport = this.scroll, gutter = this.kind === 'line') {
+        if (!targets.length) return this.close();
+        this.plugin.pending('Avy');
+        const alphabet = 'asdfghjkl';
+        let digits = 1;
+        while (alphabet.length ** digits < targets.length) digits++;
+        this.targets = targets;
+        for (const [index, target] of targets.entries()) {
+            let n = index;
+            target.code = '';
+            for (let i = 0; i < digits; i++) {
+                target.code = alphabet[n % alphabet.length] + target.code;
+                n = Math.floor(n / alphabet.length);
+            }
+        }
+        this.hints = new JumpHints(viewport, gutter);
+        this.render();
+    }
+
+    render() {
+        const active = this.targets.filter(t => t.code.startsWith(this.prefix));
+        if (!active.length) return this.close();
+        if (active[0].code === this.prefix) return this.accept(active[0]);
+        this.hints.render(active, this.prefix.length);
+    }
+}
+
+class EditorJump extends Jump {
+    constructor(plugin, ed, spec) {
+        super(plugin, ed.view.$scroll_container, spec);
+        this.editor = ed;
+    }
+
     search(painted = false) {
         clearTimeout(this.timer);
         const ed = this.editor;
@@ -1267,32 +1341,6 @@ class Jump {
         this.choose(targets);
     }
 
-    choose(targets) {
-        if (!targets.length) return this.close();
-        this.plugin.pending('Avy');
-        const alphabet = 'asdfghjkl';
-        let digits = 1;
-        while (alphabet.length ** digits < targets.length) digits++;
-        this.targets = targets;
-        for (const [index, target] of targets.entries()) {
-            let n = index;
-            target.code = '';
-            for (let i = 0; i < digits; i++) {
-                target.code = alphabet[n % alphabet.length] + target.code;
-                n = Math.floor(n / alphabet.length);
-            }
-        }
-        this.hints = new JumpHints(this.editor.view.$scroll_container, this.kind === 'line');
-        this.render();
-    }
-
-    render() {
-        const active = this.targets.filter(t => t.code.startsWith(this.prefix));
-        if (!active.length) return this.close();
-        if (active[0].code === this.prefix) return this.accept(active[0]);
-        this.hints.render(active, this.prefix.length);
-    }
-
     accept(target) {
         this.close();
         const ed = this.editor;
@@ -1306,6 +1354,62 @@ class Jump {
             state.head = { item, col: point, row: items.indexOf(item) - items.indexOf(state.anchor.item) };
             ed.visual(state);
         } else ed.goItem(item, point);
+    }
+}
+
+class SidebarJump extends Jump {
+    constructor(plugin, side, spec) {
+        super(plugin, side.scrollNode, spec);
+        this.side = side;
+    }
+
+    search() {
+        clearTimeout(this.timer);
+        const side = this.side;
+        if (globalThis.g_focusedComponent !== side || !side.node.isConnected) return this.close();
+        const rows = sidebarRows(side);
+        const origin = rows.findIndex(row => row.guid === side.focusedItem?.guid);
+        const bounds = side.node.getBoundingClientRect();
+        const list = this.scroll.getBoundingClientRect();
+        const word = this.kind === 'word' ? '(?<![\\p{L}\\p{N}_])(?=[\\p{L}\\p{N}_])' : '';
+        const pattern = this.query && new RegExp(word + RegExp.escape(this.query), this.query === this.query.toLowerCase() ? 'iu' : 'u');
+        const range = document.createRange();
+        const targets = [];
+        for (const [index, row] of rows.entries()) {
+            if (this.direction && origin >= 0 && (index - origin) * this.direction <= 0) continue;
+            if (this.kind === 'heading' && !row.targetSidebarView && !row.children?.length) continue;
+            // Record titles are rendered by the collection, not stored on the menu item.
+            const node = side.cachedMenuItemNodes.get(row.guid);
+            const label = node?.querySelector('.sidebar-item-label');
+            if (!label?.checkVisibility()) continue;
+            const box = label.getBoundingClientRect();
+            const clip = this.scroll.contains(node) ? list : bounds;
+            if (!box.width || !box.height || box.top < clip.top || box.bottom > clip.bottom) continue;
+            if (pattern) {
+                const text = label.firstChild;
+                if (text?.nodeType !== Node.TEXT_NODE) continue;
+                const match = pattern.exec(text.data);
+                if (!match) continue;
+                // Don't offer a hit hidden past the clipped end of a long title.
+                if (label.scrollWidth > label.clientWidth) {
+                    range.setStart(text, match.index);
+                    range.setEnd(text, match.index + match[0].length);
+                    if (range.getBoundingClientRect().right > box.right) continue;
+                }
+            }
+            // Rows, not individual characters, are selectable. Keep a single
+            // aligned hint per row clear of indentation and disclosure arrows.
+            targets.push({ guid: row.guid, node, rect: new DOMRect(bounds.right, box.top, 0, box.height) });
+        }
+        if (this.direction < 0) targets.reverse();
+        this.choose(targets, side.node, true);
+    }
+
+    accept({ guid, node }) {
+        this.close();
+        const side = this.side;
+        if (globalThis.g_focusedComponent !== side || !node.isConnected || side.cachedMenuItemNodes.get(guid) !== node) return;
+        selectSidebarRow(side, side.cachedItemsInView[guid]);
     }
 }
 
@@ -1778,7 +1882,7 @@ const windowMoves = new Map([['SPC', null], ['SPC w', null], ['C-w', null]]);
 for (const [sequence, command] of orgMaps.NORMAL) {
     if (/^evil-window-(left|right|up|down|next|prev|mru)$/.test(command)) windowMoves.set(sequence, command);
 }
-const sidebarMap = new Map([...groupFolds, ['g', null], ['g g', 'first row']]);
+const sidebarMap = new Map([...groupFolds, ['g', null], ['g g', 'first row'], ['g s', null]]);
 for (const [sequence, command] of windowMoves) {
     if (!command || /^evil-window-(right|next|prev|mru)$/.test(command)) {
         sidebarMap.set(sequence, command && 'return to panel');
@@ -1786,7 +1890,10 @@ for (const [sequence, command] of windowMoves) {
 }
 const browseMap = new Map([['g', null], ['g g', 'first line'], ['g s', null]]);
 for (const [sequence, command] of orgMaps.NORMAL) {
-    if (jumps[command] && !sequence.startsWith('SPC ')) browseMap.set(sequence, command);
+    if (jumps[command] && !sequence.startsWith('SPC ')) {
+        browseMap.set(sequence, command);
+        sidebarMap.set(sequence, command);
+    }
 }
 
 function sidebarRows(side) {
