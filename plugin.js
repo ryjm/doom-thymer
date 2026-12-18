@@ -349,12 +349,12 @@ class Plugin extends AppPlugin {
         return lead;
     }
 
-    releaseEdit(lead) {
-        const { ed } = lead;
-        if (!ed.focused() || !NoteEditor.editable(ed.view) || this.state.mode !== lead.mode || this.keys ||
-            ed.view.selection.Y()?.list_item !== ed.item || ed.view.selection.Y().W() !== ed.col ||
-            !ed.view.selection.nr() || ed.view.Ze()?.dropdown || ed.item.ki() !== ed.length) return;
-        this.normal(ed, lead.key);
+    releaseLead(lead) {
+        const { ed, key } = lead;
+        if (!ed.focused() || this.state.mode !== lead.mode || this.keys || ed.view.Ze()?.dropdown ||
+            ed.view.selection.Y()?.list_item !== ed.item || ed.view.selection.Y().W() !== ed.col) return;
+        if (key === 'j' || key === 'k') return NoteEditor.navigate(ed.view, ed.event, key);
+        if (NoteEditor.editable(ed.view) && ed.view.selection.nr() && ed.item.ki() === ed.length) this.normal(ed, key);
     }
 
     dispatch(view, key, event) {
@@ -366,9 +366,6 @@ class Plugin extends AppPlugin {
             this.guide.root.scrollTop += this.guide.root.clientHeight * (key === 'PageUp' ? -1 : 1);
             return true;
         }
-        // Read-only rows can point to writable source notes. Never run the
-        // editing grammar, including delayed chords, against those rows.
-        if (this.readOnly) return this.browse(view, key, event);
         const lead = this.takeLead();
         if (lead) {
             const elapsed = event.timeStamp - lead.time;
@@ -377,38 +374,51 @@ class Plugin extends AppPlugin {
             const delay = escape ? 150 : lead.key === key ? 200 : 100;
             if (command && !event.repeat && elapsed >= 0 && elapsed <= delay && lead.ed.view === view &&
                 this.completeChord(lead, event, command)) return true;
-            if (lead.timer && key !== 'Escape' && key !== 'C-g') this.releaseEdit(lead);
+            if (lead.timer && key !== 'Escape' && key !== 'C-g') {
+                this.releaseLead(lead);
+                if (!lead.ed.focused()) return true;
+            }
             // Two fast identical motions form a pair of their own. Don't reuse
             // the second j of jj as the start of jk when reversing direction.
             if (this.commandMode && !command && lead.key === key && elapsed <= delay) {
                 return this.handle(view, key, event);
             }
         }
-        if (event.repeat || this.keys || this.state.mode === 'MARK' || !chordStarts.has(key)) {
+        const motion = this.commandMode && avyStarts.has(key);
+        if (event.repeat || this.keys || this.state.mode === 'MARK' || (this.readOnly ? !motion : !chordStarts.has(key))) {
             return this.handle(view, key, event);
         }
-        const ed = NoteEditor.atCaret(view, event);
+        const caret = motion && view.selection.Y();
+        const ed = caret && NoteEditor.navigable(caret.list_item)
+            ? new NoteEditor(view, caret, event)
+            : NoteEditor.atCaret(view, event);
         const mode = this.state.mode;
         if (!ed || (!this.commandMode && !ed.collapsed)) return this.handle(view, key, event);
         const first = { key, time: event.timeStamp, ed, mode, head: this.state.head };
-        // Delete cannot be speculatively executed. Other first keys move
-        // immediately or type normally, even if the user changes focus.
-        if ((mode === 'NORMAL' && key === 'D') || (first.head && key === 'd')) {
+        // A first motion normally runs immediately. At a section boundary it
+        // can hand focus to the title or backlinks before the chord completes.
+        const leavesEditor = mode === 'NORMAL' && !view.editorPanel.focusSearchResult &&
+            ((key === 'k' && view.editorPanel.propseditor && ed.item === view.Ke()) ||
+             (key === 'j' && view.editorPanel.backrefsFooter?.ee() && ed.item === view.jn()));
+        if (leavesEditor || (mode === 'NORMAL' && key === 'D') || (first.head && key === 'd')) {
             this.lead = first;
             first.timer = setTimeout(() => {
-                if (this.lead === first) this.releaseEdit(this.takeLead());
-            }, key === 'd' ? 100 : 200);
+                if (this.lead === first) this.releaseLead(this.takeLead());
+            }, key === 'D' ? 200 : 100);
             return true;
         }
         const handled = this.handle(view, key, event);
-        if (this.state.mode === mode && this.view === view && !this.jump &&
+        if (this.state.mode === mode && this.view === view && !this.jump && (!motion || !this.keys) &&
             (this.commandMode || !handled)) this.lead = first;
         return handled;
     }
 
     completeChord(lead, event, command) {
         const { view, item, col } = lead.ed;
-        if (!NoteEditor.writable(item)) return false;
+        // Only Avy can complete from a read-only position. In Insert and
+        // Emacs modes the first character is real text and must be editable.
+        const jump = this.commandMode && jumps[command];
+        if (jump ? !NoteEditor.navigable(item) : this.readOnly || !NoteEditor.writable(item)) return false;
         if (lead.mode === 'INSERT' || lead.mode === 'EMACS') {
             const ed = NoteEditor.atCaret(view, event);
             if (!ed?.collapsed || item !== ed.item || ed.col !== col + 1 ||
@@ -423,7 +433,7 @@ class Plugin extends AppPlugin {
         if (command === 'evil-escape') this.setMode('NORMAL');
         else if (command === 'prefix') this.pending(',,');
         else {
-            const ed = NoteEditor.atCaret(view, event);
+            const ed = jump ? lead.ed : NoteEditor.atCaret(view, event);
             if (ed) this.command(ed, command);
         }
         return true;
@@ -553,6 +563,7 @@ class Plugin extends AppPlugin {
     }
 
     handle(view, key, e) {
+        if (this.readOnly) return this.browse(view, key, e);
         const { mode } = this.state;
         const insert = mode === 'INSERT' || mode === 'EMACS';
         if (key === 'C-z') {
@@ -1021,9 +1032,14 @@ const chordBindings = {
     "fj": "doom/window-enlargen", "dj": "balance-windows", ",,": "prefix"
 };
 const chordKeys = new Map();
+const avyStarts = new Set();
 for (const [pair, command] of Object.entries(chordBindings)) {
     chordKeys.set(pair, command);
     chordKeys.set(pair[1] + pair[0], command);
+    if (command.startsWith('avy-')) {
+        avyStarts.add(pair[0]);
+        avyStarts.add(pair[1]);
+    }
 }
 const chordStarts = new Set(Object.keys(chordBindings).join(''));
 
