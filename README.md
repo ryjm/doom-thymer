@@ -2,6 +2,13 @@
 
 Vim motions, Emacs keys and Avy jumps for [Thymer Desktop](https://thymer.com/desktop) on Linux and macOS. No build step or Emacs installation required.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="media/perseid-dark.webp">
+    <img src="media/perseid-light.webp" width="536" alt="Avy labels beside each line of a meteor-watching checklist after pressing j and l together.">
+  </picture>
+</p>
+
 ## Install once per workspace
 
 Open **Settings → Plugins → Manage Plugins → Global Plugins**. If **doom-thymer** is already enabled, sign into the same workspace on the other computer. The plugin syncs with the workspace.
@@ -17,6 +24,10 @@ The optional [Linux keyboard profile](shortcuts.jsonc) changes app-wide shortcut
 
 Click in a note and look for `NORMAL` in the status bar. Press `i` to type, `Esc` to stop typing, and `Ctrl+Z` to switch between Evil and Emacs editing. On a Mac, use Control for `Ctrl` and Option for `Alt`. Command shortcuts stay with Thymer.
 
+<p align="center">
+  <img src="media/editing-modes.gif" width="536" alt="Press Alt+f twice to move forward two words in Insert mode. Esc returns to Normal mode, then w v e selects the word headlamp.">
+</p>
+
 | Keys | Action |
 | --- | --- |
 | `h j k l`, `w b e`, `gg`, `G` | Move by character, line, word, or document. `3j` moves down three lines. |
@@ -29,9 +40,23 @@ Click in a note and look for `NORMAL` in the status bar. Press `i` to type, `Esc
 
 Pause after `Space`, `g s`, or `z` for the available keys. In Search, `Esc` moves from the query to the results. `/` returns to the query.
 
+<details>
+<summary>Pause after <code>z</code> to find the fold commands</summary>
+
+<img src="media/folding.gif" width="536" alt="4j moves to Observation log. Pausing after z shows the fold commands. Pressing a hides the entries, and za brings them back.">
+
+</details>
+
 ### Avy
 
 Press `j` and `l` within 100 ms, in either order. Type a highlighted label to jump to that line. Use `jk` followed by a character, or `jw` followed by a word initial, to narrow the targets. Sidebar jumps select a row without opening it.
+
+<details>
+<summary>Jump to a task with <code>jl</code> and its label</summary>
+
+<img src="media/avy-jump.gif" width="536" alt="After the jl chord, s narrows the labels to two tasks. A second s jumps to the last task. Another jl followed by aa returns to the first heading.">
+
+</details>
 
 For sequential keys, type `g s s` and two characters, or `g s /` and a longer query. `Backspace` backs up one step. `Esc` cancels.
 
