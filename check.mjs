@@ -4,10 +4,11 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-const usage = `Usage: node check.mjs [--emacs] [--client FILE] [shortcuts.jsonc]
-Defaults to the adjacent shortcuts.jsonc and the public Thymer client.
---emacs compares the plugin's command table with the running Doom instance in a temporary Org buffer.
---client FILE reads a saved js/frontend/app-*.js instead of fetching it.`;
+const usage = `Usage: node check.mjs [--emacs] [--client FILE] [--hyprland FILE] [shortcuts.jsonc]
+Checks the plugin package and optional Linux shortcut profile against Thymer.
+--emacs compares bindings with a running Doom instance in a temporary Org buffer.
+--client uses a local copy of Thymer's public js/frontend/app-*.js bundle.
+--hyprland checks a Hyprland Nix file instead of the current session.`;
 const read = path => readFileSync(path, 'utf8');
 const warn = message => console.error(`warning: ${message}`);
 function error(message) {
@@ -137,8 +138,8 @@ function liveBinds() {
     return binds;
 }
 
-function configuredBinds() {
-    const nix = read(new URL('../../hyprland.nix', import.meta.url));
+function configuredBinds(file) {
+    const nix = read(file);
     const mod = nix.match(/^\s*"\$mod"\s*=\s*"(\w+)"/m)?.[1];
     const bits = { SUPER: 64, CTRL: 4, ALT: 8, SHIFT: 1 };
     const binds = [];
@@ -154,14 +155,7 @@ function configuredBinds() {
     return binds;
 }
 
-function checkHyprland(bindings, pluginKeys) {
-    let binds;
-    try {
-        binds = liveBinds();
-    } catch (e) {
-        warn(`live Hyprland unavailable (${e.message}); checking literal binds in hyprland.nix only`);
-        binds = configuredBinds();
-    }
+function checkHyprland(bindings, pluginKeys, binds) {
     const symbols = {
         return: 'Enter', kp_enter: 'NumpadEnter', prior: 'PageUp', next: 'PageDown', page_up: 'PageUp', page_down: 'PageDown',
         left: 'ArrowLeft', right: 'ArrowRight', up: 'ArrowUp', down: 'ArrowDown', bracketleft: '[', bracketright: ']',
@@ -264,12 +258,25 @@ function checkEmacs() {
     return pluginKeys;
 }
 
+function checkPackage() {
+    const manifest = JSON.parse(read(new URL('thymer-plugin.json', import.meta.url)));
+    const config = JSON.parse(read(new URL(manifest.files.config, import.meta.url)));
+    if (manifest.type !== 'global' || manifest.name !== config.name || config.ver !== 1) {
+        error('Expected matching global plugin metadata and a version 1 configuration');
+    }
+    if (!/^\d+\.\d+\.\d+$/.test(manifest.version)) error('Expected a three-part manifest version');
+    const source = fileURLToPath(new URL(manifest.files.js, import.meta.url));
+    execFileSync(process.execPath, ['--check', source], { stdio: 'inherit' });
+    console.log(`${manifest.name} ${manifest.version}`);
+}
+
 function main() {
     const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-        client: { type: 'string' }, emacs: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+        client: { type: 'string' }, emacs: { type: 'boolean' }, hyprland: { type: 'string' }, help: { type: 'boolean', short: 'h' },
     } });
     if (values.help) return console.log(usage);
     if (positionals.length > 1) throw new Error(usage);
+    checkPackage();
     const file = positionals[0] ?? fileURLToPath(new URL('shortcuts.jsonc', import.meta.url));
     const shortcuts = parse(file, read(file));
     try {
@@ -279,7 +286,11 @@ function main() {
     } catch (e) {
         error(`Thymer actions and defaults unchecked: ${e.message}. Supply --client FILE with the public app bundle.`);
     }
-    checkHyprland(shortcuts.bindings, values.emacs ? checkEmacs() : []);
+    const pluginKeys = values.emacs ? checkEmacs() : [];
+    if (values.hyprland || process.env.HYPRLAND_INSTANCE_SIGNATURE) {
+        const binds = values.hyprland ? configuredBinds(values.hyprland) : liveBinds();
+        checkHyprland(shortcuts.bindings, pluginKeys, binds);
+    }
 }
 
 try {

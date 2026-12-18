@@ -1,6 +1,7 @@
 class Plugin extends AppPlugin {
     onLoad() {
-        if (!document.body.classList.contains('is-desktop-linux')) return;
+        this.mac = document.body.classList.contains('is-desktop-mac');
+        if (!this.mac && !document.body.classList.contains('is-desktop-linux')) return;
         this.listeners = new AbortController();
         this.state = { mode: 'NORMAL' };
         this.keys = '';
@@ -245,9 +246,7 @@ class Plugin extends AppPlugin {
             return;
         }
         try {
-            const key = (e.ctrlKey ? 'C-' : '') + (e.altKey ? 'M-' : '') +
-                (e.shiftKey && (e.key.length > 1 || e.ctrlKey || e.altKey) ? 'S-' : '') +
-                (e.ctrlKey || e.altKey ? e.key.toLowerCase() : e.key);
+            const key = editorKey(e, this.mac);
             if (overview) {
                 if (this.windowKey(key, component)) this.consume(e);
                 return;
@@ -534,7 +533,7 @@ class Plugin extends AppPlugin {
             target.navigateTo(current.getNavigation());
         }
         this.ui.setActivePanel(target);
-        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', ctrlKey: true, shiftKey: true, cancelable: true }));
+        desktopAction('launch_cmdpal_jump');
     }
 
     swap(ed, target) {
@@ -636,7 +635,7 @@ class Plugin extends AppPlugin {
                 break;
             case '/': case 'i':
                 if (search.focusQueryInput) search.focusQueryInput();
-                else if (key === '/') ed.shortcut('s', { ctrlKey: true });
+                else if (key === '/') desktopAction('search_panel', event);
                 break;
             default:
                 // Keep native result preview, open, Escape, menus and arrows.
@@ -742,12 +741,15 @@ class Plugin extends AppPlugin {
             this.pending('');
             return true;
         }
-        if (mode === 'MARK') {
-            const move = markMotions[key];
-            if (move) {
-                ed.action('nav.select' + move);
-                return true;
-            }
+        const move = emacsMotions[key];
+        if (move && (mode === 'MARK' || !key.startsWith('Arrow'))) {
+            const action = mode === 'MARK' ? 'select' + move : move[0].toLowerCase() + move.slice(1);
+            ed.action('nav.' + action);
+            return true;
+        }
+        if (key === 'C-s') {
+            desktopAction('search_panel', e);
+            return true;
         }
         if (key === 'M-w' || key === 'C-w' || key === 'M-d' || key === 'C-k' ||
             key === 'C-S-k' || key === 'C-backspace' || key === 'C-delete' || key === 'C-S-backspace') {
@@ -779,7 +781,7 @@ class Plugin extends AppPlugin {
             return false;
         }
         if (key === 'C-r') {
-            ed.shortcut('Z', { ctrlKey: true, shiftKey: true });
+            desktopAction('redo', e);
             return true;
         }
         if (key === 'C-d' || key === 'C-u') {
@@ -820,7 +822,6 @@ class Plugin extends AppPlugin {
             case 'balance-windows': return this.layout(ed, { type: 'balance' });
             case 'switch-to-buffer-other-window': return this.otherBuffer();
             case 'crux-switch-to-previous-buffer': return this.windowCommand(ed, 'back');
-            case 'ivy-switch-buffer': return ed.shortcut('P', { ctrlKey: true, shiftKey: true });
             case 'tab-bar-switch-to-prev-tab': return this.windowCommand(ed, 'prev');
             case 'evil-tab-next': return this.windowCommand(ed, 'next');
             case 'evil-backward-section-begin': case 'evil-forward-section-begin': {
@@ -835,12 +836,13 @@ class Plugin extends AppPlugin {
                 }
                 return;
             }
-            case 'helm-M-x': return ed.shortcut('x', { altKey: true });
+            case 'helm-M-x': return desktopAction('launch_cmdpal', ed.event);
+            case 'ivy-switch-buffer':
             case 'org-iswitchb': case 'helm-buffers-list': case '+helm/workspace-mini':
             case 'helm-find-files': case '+helm/projectile-find-file': case '+default/find-in-notes':
-            case 'org-roam-node-find': return ed.shortcut('P', { ctrlKey: true, shiftKey: true });
+            case 'org-roam-node-find': return desktopAction('launch_cmdpal_jump', ed.event);
             case 'org-capture': case 'org-roam-capture':
-                if (ed.collapsed) ed.shortcut('N', { ctrlKey: true, shiftKey: true });
+                if (ed.collapsed) desktopAction('panel.link_to_new_page', ed.event);
                 return;
             case 'thymer/promote-selection':
                 if (!ed.promoteSelection()) {
@@ -866,9 +868,9 @@ class Plugin extends AppPlugin {
                     state: { searchQuery: '@task' },
                 });
             case '+default/search-project': case '+default/search-buffer': case 'swiper':
-                return ed.shortcut('s', { ctrlKey: true });
-            case 'crux-visit-term-buffer': return ed.shortcut('I', { altKey: true, shiftKey: true });
-            case 'crux-rename-file-and-buffer': return ed.shortcut('F2');
+                return desktopAction('search_panel', ed.event);
+            case 'crux-visit-term-buffer': return desktopAction('inlineTerminal', ed.event);
+            case 'crux-rename-file-and-buffer': return desktopAction('panel.rename_inline', ed.event);
             case 'crux-other-window-or-switch-buffer':
                 return this.windowCommand(ed, this.ui.getPanels().length > 1 ? 'next' : 'back');
             case 'split-window-right': case 'split-window-below': return this.windowCommand(ed, 'vsplit');
@@ -880,8 +882,9 @@ class Plugin extends AppPlugin {
                 return this.windowCommand(ed, 'back');
             case 'next-buffer': return this.windowCommand(ed, 'forward');
             case '+workspace/other': case '+workspace/switch-left': case '+workspace:switch-previous':
-                return ed.workspace(-1);
-            case '+workspace/switch-right': case '+workspace:switch-next': return ed.workspace(1);
+                return desktopAction('workspace_switch_previous', ed.event);
+            case '+workspace/switch-right': case '+workspace:switch-next':
+                return desktopAction('workspace_switch_next', ed.event);
             case 'org-cycle': case 'origami-toggle-node': return ed.fold('toggle');
             case '+org/close-fold': return ed.fold('fold');
             case '+org/open-fold': return ed.fold('unfold');
@@ -896,8 +899,8 @@ class Plugin extends AppPlugin {
             case 'org-backward-heading-same-level': return ed.outline('b');
             case 'org-forward-element': return ed.goItem(ed.item.Ie);
             case 'org-backward-element': return ed.goItem(ed.item.ae);
-            case 'org-narrow-to-subtree': return ed.shortcut('ArrowDown', { altKey: true });
-            case 'bh/widen': return ed.shortcut('ArrowUp', { altKey: true });
+            case 'org-narrow-to-subtree': return desktopAction('panel.zoom_in', ed.event);
+            case 'bh/widen': return desktopAction('panel.zoom_out', ed.event);
             case 'org-ctrl-c-ctrl-c':
                 if (ed.item.state.type === 'task') ed.action('editor.toggleCheckbox');
                 return;
@@ -933,8 +936,8 @@ class Plugin extends AppPlugin {
     }
 
     windowCommand(ed, action) {
-        if (action === 'back' || action === 'forward') return ed.shortcut(action === 'back' ? '[' : ']', { altKey: true });
-        if (action === 'vsplit' || action === 'split') return ed.shortcut('\\', { ctrlKey: true });
+        if (action === 'back' || action === 'forward') return desktopAction('panel.history_' + action, ed.event);
+        if (action === 'vsplit' || action === 'split') return desktopAction('panel.split', ed.event);
         const panels = this.ui.getPanels().filter(p => !p.isSidebar());
         const active = this.ui.getActivePanel()?.getId();
         const index = panels.findIndex(p => p.getId() === active);
@@ -970,12 +973,7 @@ class Plugin extends AppPlugin {
         if (target) this.ui.setActivePanel(target);
         // The sidebar is a focusable component, not a panel. Thymer keeps
         // the editor as its return target, even in a single-panel layout.
-        else if (action === 'left') {
-            const focused = document.activeElement;
-            (focused.shadowRoot?.activeElement ?? focused).dispatchEvent(new KeyboardEvent('keydown', {
-                key: '0', code: 'Digit0', ctrlKey: true, bubbles: true, composed: true, cancelable: true,
-            }));
-        }
+        else if (action === 'left') desktopAction('focus_sidebar', ed?.event);
     }
 
     daily(ed, day, command) {
@@ -983,7 +981,7 @@ class Plugin extends AppPlugin {
         if (day === 'date') {
             const calendar = panel.getElement()?.querySelector('[data-action=\"plugin.journal_open_calendar\"]');
             if (calendar) calendar.click();
-            else ed.shortcut('P', { ctrlKey: true, shiftKey: true });
+            else desktopAction('launch_cmdpal_jump', ed.event);
             return;
         }
         const user = this.data.getActiveUsers().find(u => u.guid === ed.view.universe.userId);
@@ -1082,7 +1080,7 @@ class Plugin extends AppPlugin {
                 if (motion === 'O') ed.action('editor.insertLineAbove');
                 this.setMode('INSERT');
                 break;
-            case 'u': ed.shortcut('z', { ctrlKey: true }); break;
+            case 'u': desktopAction('undo', ed.event); break;
             case 'p': case 'P': if (this.register) ed.paste(this.register, motion); break;
             case '.': if (this.lastEdit) this.normal(ed, this.lastEdit); break;
             case 'D': case 'C': case 'Y': this.normal(ed, ({ D: 'd$', C: 'c$', Y: 'y$' })[motion]); break;
@@ -1104,6 +1102,30 @@ class Plugin extends AppPlugin {
                 else ed.motion(motion, count, false);
         }
     }
+}
+
+// Route the same actions Thymer uses for shortcuts. Their physical bindings
+// differ by platform and can be changed in the user's keyboard settings.
+function desktopAction(name, event) {
+    for (let component = globalThis.g_focusedComponent; component; component = component.parent) {
+        if (component.onAction(name, event) || component.mr?.()) return;
+    }
+}
+
+function editorKey(event, mac) {
+    const { ctrlKey, altKey, shiftKey, code } = event;
+    let key = event.key;
+    // macOS reports Option+B as ∫ and Option+F as ƒ. Leave Command, dead
+    // keys and composition to the OS in the keydown guard.
+    if (mac && altKey) {
+        if (/^Key[A-Z]$/.test(code)) key = code.slice(3);
+        else if (code === 'Space') key = ' ';
+        else if (shiftKey && code === 'Comma') key = '<';
+        else if (shiftKey && code === 'Period') key = '>';
+    }
+    const modified = ctrlKey || altKey;
+    return (ctrlKey ? 'C-' : '') + (altKey ? 'M-' : '') +
+        (shiftKey && (key.length > 1 || modified) ? 'S-' : '') + (modified ? key.toLowerCase() : key);
 }
 
 // Emacs key-chord matches both orders. jj belongs to evil-escape, not key-chord.
@@ -2020,15 +2042,14 @@ function emacsKey(key) {
     return emacsNames[key] ?? key;
 }
 
-const markMotions = {
+const emacsMotions = {
     'C-b': 'Left', 'C-f': 'Right', 'C-p': 'Up', 'C-n': 'Down', 'C-a': 'Home', 'C-e': 'End',
     'M-b': 'WordLeft', 'M-f': 'WordRight', 'C-arrowleft': 'WordLeft', 'C-arrowright': 'WordRight',
     'C-v': 'PageDown', 'M-v': 'PageUp',
     ArrowLeft: 'Left', ArrowRight: 'Right', ArrowUp: 'Up', ArrowDown: 'Down', Home: 'Home', End: 'End',
 };
 
-// Only this adapter accesses Thymer's private virtual editor. Text offsets are graphemes,
-// not DOM or JS string offsets. Keep mutations in the editor's own undo history.
+// Thymer positions are grapheme offsets, not JavaScript string indices.
 class NoteEditor {
     static enterResults(plugin, event) {
         const field = event.target;
@@ -2110,11 +2131,6 @@ class NoteEditor {
     get collapsed() { return this.view.selection.isCollapsed(); }
     point(col = this.col) { return { item: this.item, col }; }
     action(name) { this.view.action_handler.Es('', name, this.event); }
-    shortcut(key, options) {
-        this.event.composedPath()[0].dispatchEvent(new KeyboardEvent('keydown', {
-            key, ...options, bubbles: true, composed: true, cancelable: true,
-        }));
-    }
     panelGrid() {
         for (let node = this.view.editorPanel; node; node = node.parent) {
             if (node.node?.classList.contains('panels-grid')) return node;
@@ -2153,13 +2169,6 @@ class NoteEditor {
         if (type === 'heading') item.setHeadingSize(1);
         item.Dt(type);
         this.goItem(item, Math.min(this.col, item.ki()));
-    }
-
-    workspace(direction) {
-        const action = direction < 0 ? 'workspace_switch_previous' : 'workspace_switch_next';
-        for (let panel = this.view.editorPanel; panel; panel = panel.parent) {
-            if (panel.onAction?.(action, this.event)) break;
-        }
     }
 
     fold(operation, scope = 'item') {

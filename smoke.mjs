@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const [workspace, collection] = process.argv.slice(2);
+if (!workspace || !collection || process.argv.length !== 4) {
+    console.error('Usage: node smoke.mjs WORKSPACE COLLECTION');
+    process.exit(2);
+}
+
+const code = readFileSync(new URL('plugin.js', import.meta.url), 'utf8');
+const { name } = JSON.parse(readFileSync(new URL('plugin.json', import.meta.url), 'utf8'));
+
+async function call(name, args = {}) {
+    const response = await fetch('http://127.0.0.1:13100/mcp', {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { workspace, ...args } } }),
+    });
+    if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
+    const { result, error } = await response.json();
+    if (error) throw new Error(error.message);
+    const text = result.content[0].text;
+    if (result.isError) throw new Error(`${name}: ${text}`);
+    return JSON.parse(text);
+}
+
+// Runs inside Thymer's temporary preview. Never send a key to another page.
+async function exercise(plugin, { record, report, first, second, third }) {
+    const output = await plugin.data.getLineItem(report);
+    const active = () => plugin.ui.getActivePanel();
+    const frame = () => new Promise(requestAnimationFrame);
+    const check = (ok, message) => { if (!ok) throw new Error(message); };
+    try {
+        check(!document.body.matches('.is-cmdpal-open, .is-modal-open'), 'Close the command palette or dialog first');
+        const panel = plugin.ui.getPanels().find(p => p.getActiveRecord()?.guid === record);
+        check(panel, 'Scratch panel not found');
+        plugin.ui.setActivePanel(panel);
+        await frame();
+        // The split and plugin reload both animate. Neither caret coordinates
+        // nor the active list view are stable until those transitions finish.
+        await Promise.allSettled(document.body.getAnimations()
+            .filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime))
+            .map(a => a.finished));
+        await frame();
+        const view = panel._getPanel().getBody().getPanelBodyComponent().listview;
+        const item = view.getItems().find(i => i.state.guid === first);
+        check(item && view.container.xt(), 'Scratch note is not writable');
+        const position = item.P(0);
+        view.de();
+        view.setSelectionRange(position, position);
+        await frame();
+        const caret = () => view.selection.Y();
+        const on = id => caret().list_item.state.guid === id;
+        const input = globalThis.g_virtual_input;
+        function press(key, options) {
+            check(active()?.getActiveRecord()?.guid === record && input.view === view && view.co(), 'Lost scratch focus');
+            input.$textarea.dispatchEvent(new KeyboardEvent('keydown', {
+                key, bubbles: true, cancelable: true, composed: true, ...options,
+            }));
+        }
+        check(plugin.state?.mode === 'NORMAL', 'Not in Normal mode');
+        press('j');
+        check(on(second), 'j did not move down');
+        press('Escape');
+        press('k');
+        check(on(first), 'k did not move up');
+        press('Escape');
+        press('i');
+        check(plugin.state.mode === 'INSERT', 'i did not enter Insert mode');
+        press('f', { ctrlKey: true, code: 'KeyF' });
+        check(caret().W() === 1, 'Ctrl+F did not move one character');
+        press(plugin.mac ? 'ƒ' : 'f', { altKey: true, code: 'KeyF' });
+        check(caret().W() === 5, 'Alt+F did not reach the end of Alpha');
+        press('Escape');
+        check(plugin.state.mode === 'NORMAL', 'Escape did not return to Normal mode');
+        press('0');
+        press('x');
+        check(item.In(0) === 'l', 'x did not delete the first character');
+        press('u');
+        check(item.In(0) === 'A' && item.ki() === 11, 'Undo did not restore the first line');
+        press('j');
+        press('l');
+        const deadline = performance.now() + 3000;
+        while (plugin.jump && !plugin.jump.hints && performance.now() < deadline) await frame();
+        const target = plugin.jump?.targets?.find(t => t.item.state.guid === third);
+        check(target && plugin.jump.hints.root.isConnected, 'jl did not label the third line');
+        for (const key of target.code) press(key);
+        check(on(third) && !plugin.jump, 'Avy selected the wrong line');
+        await output.setSegments([{ type: 'text', text: plugin.mac ? 'pass macOS' : 'pass Linux' }]);
+    } catch (error) {
+        await output.setSegments([{ type: 'text', text: `fail: ${error.message}` }]);
+    }
+}
+
+const readPlugin = () => call('get_plugin_code', { plugin: name });
+const installed = await readPlugin();
+assert(!installed.config.off, `${name} is disabled`);
+assert(installed.code === code, 'The installed plugin differs from this checkout. Sync or update it first.');
+const { guid: record } = await call('create_record', { collection, title: `Doom Editing test ${randomUUID()}` });
+assert(record, 'Could not create the scratch note');
+try {
+    const add = async (content, after) => (await call('create_line_item', { record, type: 'text', content, after })).guid;
+    const first = await add('Alpha bravo');
+    const second = await add('Second line', first);
+    const third = await add('Third line', second);
+    const report = await add('Pending', third);
+    const fixture = { record, report, first, second, third };
+    assert(Object.values(fixture).every(Boolean), 'Incomplete scratch note');
+    await call('create_panel', { record });
+    const preview = `${code}\nconst load = Plugin.prototype.onLoad;
+Plugin.prototype.onLoad = function () {
+    load.call(this);
+    queueMicrotask(() => (${exercise})(this, ${JSON.stringify(fixture)}));
+};`;
+    const loadPreview = code => call('preview_plugin', { plugin: installed.guid, code });
+    let status;
+    try {
+        await loadPreview(preview);
+        const deadline = Date.now() + 10000;
+        do {
+            await delay(200);
+            const { items } = await call('get_record', { record, format: 'structured' });
+            status = items.find(item => item.guid === report)?.text;
+        } while (status === 'Pending' && Date.now() < deadline);
+    } finally {
+        // Only replace our own in-memory preview. Never save over a concurrent edit.
+        if ((await readPlugin()).code === preview) await loadPreview(code);
+    }
+    assert((await readPlugin()).code === code, 'Plugin changed during the test. Check the active preview.');
+    assert(status !== 'Pending', 'Keep Thymer visible during the test');
+    assert.equal(status, `pass ${process.platform === 'darwin' ? 'macOS' : 'Linux'}`);
+    console.log(`${status}: j/k, Insert, Ctrl+F, Alt+F, Escape, delete, undo, Avy`);
+    console.log(`SHA-256 ${createHash('sha256').update(code).digest('hex')}`);
+} finally {
+    const { panels } = await call('get_open_panels');
+    const scratch = panels.find(p => p.record_guid === record);
+    if (scratch) await call('close_panel', { panel: scratch.index });
+    await call('trash_record', { record });
+}
