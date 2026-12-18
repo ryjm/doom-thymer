@@ -3,8 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const [workspace, collection] = process.argv.slice(2);
-if (!workspace || !collection || process.argv.length !== 4) {
+const [workspaceName, collectionName] = process.argv.slice(2);
+if (!workspaceName || !collectionName || process.argv.length !== 4) {
     console.error('Usage: node smoke.mjs WORKSPACE COLLECTION');
     process.exit(2);
 }
@@ -12,11 +12,11 @@ if (!workspace || !collection || process.argv.length !== 4) {
 const code = readFileSync(new URL('plugin.js', import.meta.url), 'utf8');
 const { name } = JSON.parse(readFileSync(new URL('plugin.json', import.meta.url), 'utf8'));
 
-async function call(name, args = {}) {
+async function request(name, args = {}) {
     const response = await fetch('http://127.0.0.1:13100/mcp', {
         method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
         headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { workspace, ...args } } }),
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
     });
     if (!response.ok) throw new Error(`${name}: HTTP ${response.status}`);
     const { result, error } = await response.json();
@@ -94,9 +94,14 @@ async function exercise(plugin, { record, report, first, second, third }) {
     }
 }
 
-const readPlugin = () => call('get_plugin_code', { plugin: name });
+function resolve(items, value, kind) {
+    const matches = items.filter(item => item.guid === value || item.name === value);
+    assert(matches.length === 1, `Expected one ${kind} named "${value}", found ${matches.length}. Check the name or use its GUID.`);
+    return matches[0];
+}
 
-async function testNote(installed, record) {
+async function testNote(call, installed, record) {
+    const readPlugin = () => call('get_plugin_code', { plugin: installed.guid });
     const add = async (content, after) => (await call('create_line_item', { record, type: 'text', content, after })).guid;
     const first = await add('Alpha bravo');
     const second = await add('Second line', first);
@@ -132,13 +137,19 @@ Plugin.prototype.onLoad = function () {
 }
 
 async function smoke() {
-    const installed = await readPlugin();
+    const { workspaces } = await request('list_workspaces');
+    const workspace = resolve(workspaces, workspaceName, 'workspace');
+    assert(workspace.mcp_access === 'readwrite', 'Enable Read & Write for this workspace in MCP settings.');
+    const call = (name, args) => request(name, { workspace: workspace.guid, ...args });
+    const installed = await call('get_plugin_code', { plugin: name });
     assert(!installed.config.off, `${name} is disabled`);
     assert(installed.code === code, 'The installed plugin differs from this checkout. Sync or update it first.');
+    const { collections } = await call('list_collections');
+    const collection = resolve(collections, collectionName, 'collection').guid;
     const { guid: record } = await call('create_record', { collection, title: `Doom Editing test ${randomUUID()}` });
     assert(record, 'Could not create the scratch note');
     try {
-        return await testNote(installed, record);
+        return await testNote(call, installed, record);
     } finally {
         const { panels } = await call('get_open_panels');
         const scratch = panels.find(p => p.record_guid === record);
