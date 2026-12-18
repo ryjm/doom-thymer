@@ -1,15 +1,13 @@
 class Plugin extends AppPlugin {
     onLoad() {
-        this.mac = document.body.classList.contains('is-desktop-mac');
-        if (!this.mac && !document.body.classList.contains('is-desktop-linux')) return;
-        this.listeners = new AbortController();
-        this.state = { mode: 'NORMAL' };
-        this.keys = '';
-        this.register = null;
-        this.lastEdit = '';
+        const classes = document.body.classList;
+        const web = !classes.contains('is-desktop-app');
+        const mac = web ? navigator.platform.startsWith('Mac') : classes.contains('is-desktop-mac');
+        if (!web && !mac && !classes.contains('is-desktop-linux')) return;
+
         // Thymer rewrites the caret's inline geometry on every paint.
         this.ui.injectCSS(`
-            .editor-panel.focused-component .listview-focus .listview-caret-self:not(.caret-inactive) {
+            :where(html[data-device="desktop"]) .editor-panel.focused-component .listview-focus .listview-caret-self:not(.caret-inactive) {
                 border: none;
                 border-radius: 0;
                 box-shadow: none;
@@ -26,8 +24,8 @@ class Plugin extends AppPlugin {
                     mix-blend-mode: normal;
                 }
                 &[data-doom-cursor="hollow-end"] {
-                    width: attr(data-doom-width px) !important;
-                    translate: attr(data-doom-x px) attr(data-doom-y px);
+                    width: var(--doom-glyph-width) !important;
+                    translate: var(--doom-glyph-offset);
                 }
             }
 
@@ -74,10 +72,48 @@ class Plugin extends AppPlugin {
                 }
             }
         `);
+
+        // A convertible can change input devices without reloading the plugin.
+        // Viewport changes alone must not reset an active editing session.
+        this.syncDevice = () => {
+            if (web && document.documentElement.dataset.device !== 'desktop') {
+                this.stopEditing();
+            } else if (!this.editing) {
+                this.editing = new EditingSession(this, { web, mac });
+            }
+        };
+        if (web) document.addEventListener('devicedetailschange', this.syncDevice);
+        this.syncDevice();
+    }
+
+    stopEditing() {
+        this.editing?.dispose();
+        this.editing = null;
+    }
+
+    onUnload() {
+        if (this.syncDevice) document.removeEventListener('devicedetailschange', this.syncDevice);
+        this.stopEditing();
+    }
+}
+
+class EditingSession {
+    constructor(app, { web, mac }) {
+        this.ui = app.ui;
+        this.data = app.data;
+        this.events = app.events;
+        this.workspaceGuid = app.getWorkspaceGuid();
+        this.web = web;
+        this.mac = mac;
+        this.listeners = new AbortController();
+        this.state = { mode: 'NORMAL' };
+        this.keys = '';
+        this.register = null;
+        this.lastEdit = '';
         this.status = this.ui.addStatusBarItem({
             label: this.state.mode, tooltip: 'Toggle Evil editing (Ctrl+Z)', onClick: () => this.toggle(),
         });
-        this.ui.addCommandPaletteCommand({
+        this.toggleCommand = this.ui.addCommandPaletteCommand({
             label: 'Toggle Evil editing', icon: 'ti-keyboard', onSelected: () => this.toggle(),
         });
         this.guide = new PrefixDisplay(this.status);
@@ -123,14 +159,15 @@ class Plugin extends AppPlugin {
         });
     }
 
-    onUnload() {
-        this.listeners?.abort();
+    dispose() {
+        this.listeners.abort();
         this.cancelInput();
-        if (this.focusHandler) this.events.off(this.focusHandler);
-        if (this.navigationHandler) this.events.off(this.navigationHandler);
-        if (this.closeHandler) this.events.off(this.closeHandler);
-        this.searchObservers?.forEach(({ observer }) => observer.disconnect());
-        this.register = null;
+        this.events.off(this.focusHandler);
+        this.events.off(this.navigationHandler);
+        this.events.off(this.closeHandler);
+        this.searchObservers.forEach(({ observer }) => observer.disconnect());
+        this.toggleCommand.remove();
+        this.status.remove();
     }
 
     stopWatchingSearch(id) {
@@ -152,7 +189,7 @@ class Plugin extends AppPlugin {
         const foldResults = () => {
             const view = search?.listview;
             const results = view?.container?.container_state;
-            if (!results || results === previous || view.universe.workspaceGuid !== this.getWorkspaceGuid()) return;
+            if (!results || results === previous || view.universe.workspaceGuid !== this.workspaceGuid) return;
             previous = results;
             if (view.getItems().some(NoteEditor.isResultGroup)) {
                 view.action_handler.Es('', 'nav.foldContainer', new Event('search-results'));
@@ -196,11 +233,10 @@ class Plugin extends AppPlugin {
 
     clearCursor() {
         if (!this.cursor) return;
-        const data = this.cursor.dataset;
-        delete data.doomCursor;
-        delete data.doomWidth;
-        delete data.doomX;
-        delete data.doomY;
+        delete this.cursor.dataset.doomCursor;
+        const style = this.cursor.parentElement?.style;
+        style?.removeProperty('--doom-glyph-width');
+        style?.removeProperty('--doom-glyph-offset');
         this.cursor = null;
     }
 
@@ -228,13 +264,21 @@ class Plugin extends AppPlugin {
 
     keydown(e) {
         if (this.dispatching || e.defaultPrevented || e.metaKey || e.isComposing || e.keyCode === 229 ||
-            ['Alt', 'Shift', 'Control', 'Dead', 'Process', 'AltGraph'].includes(e.key) || e.getModifierState('AltGraph')) return;
+            ['Alt', 'Shift', 'Control', 'Dead', 'Process', 'AltGraph'].includes(e.key) ||
+            e.getModifierState('AltGraph')) return;
+        if (this.web && !this.mac) {
+            // WebKit can report AltGr symbols as Ctrl+Alt without AltGraph.
+            if (e.ctrlKey && e.altKey && e.key.length === 1 && !/^[a-z]$/i.test(e.key)) return;
+            // Leave tabs, windows, the address bar and history to the browser.
+            if (e.ctrlKey && !e.altKey && /^(?:[lntw1-9]|Tab|PageUp|PageDown)$/i.test(e.key)) return;
+            if (e.altKey && !e.ctrlKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) return;
+        }
         const inEditor = e.target.id === 'virtualinput-wrapper';
         const component = !inEditor && this.commandMode && globalThis.g_focusedComponent;
         const navigation = component && (e.target === document.body || e.target === component.node) &&
             !document.body.matches('.is-cmdpal-open, .is-modal-open, .is-ac-menu-open');
         const sidebar = navigation && component.node?.matches('.sidebar.focused-component') &&
-            component.getActiveWorkspaceGuid() === this.getWorkspaceGuid() && !component.isCollapsed();
+            component.getActiveWorkspaceGuid() === this.workspaceGuid && !component.isCollapsed();
         if (this.jump?.side && (!sidebar || this.jump.side !== component)) this.jump.close();
         const overview = navigation && component.node?.closest('.overview-panel') &&
             this.ui.getActivePanel()?.getElement()?.contains(component.node);
@@ -864,7 +908,7 @@ class Plugin extends AppPlugin {
             }
             case 'org-agenda': case 'org-todo-list':
                 return this.ui.getActivePanel().navigateTo({
-                    type: 'search_panel', rootId: null, subId: null, workspaceGuid: this.getWorkspaceGuid(),
+                    type: 'search_panel', rootId: null, subId: null, workspaceGuid: this.workspaceGuid,
                     state: { searchQuery: '@task' },
                 });
             case '+default/search-project': case '+default/search-buffer': case 'swiper':
@@ -2079,7 +2123,7 @@ class NoteEditor {
         if (!['edit_panel', 'search_panel', 'version_panel', 'static_text_panel'].includes(type) ||
             panel.getElement() !== view.editorPanel.node) return null;
         // Help pages use a synthetic universe without a workspace.
-        if (type !== 'static_text_panel' && view.universe?.workspaceGuid !== plugin.getWorkspaceGuid()) return null;
+        if (type !== 'static_text_panel' && view.universe?.workspaceGuid !== plugin.workspaceGuid) return null;
         return { view, readOnly: type !== 'edit_panel' || !this.editable(view) };
     }
 
@@ -2558,9 +2602,11 @@ class NoteEditor {
             return;
         }
         const glyph = active.getBoundingClientRect(), edge = end.getBoundingClientRect();
-        caret.dataset.doomWidth = glyph.width;
-        caret.dataset.doomX = glyph.left - edge.left;
-        caret.dataset.doomY = glyph.top - edge.top;
+        // Thymer replaces the caret's inline style on every paint. Inherit the
+        // geometry instead of depending on typed CSS attr() support.
+        const style = caret.parentElement.style;
+        style.setProperty('--doom-glyph-width', `${glyph.width}px`);
+        style.setProperty('--doom-glyph-offset', `${glyph.left - edge.left}px ${glyph.top - edge.top}px`);
         caret.dataset.doomCursor = 'hollow-end';
     }
 

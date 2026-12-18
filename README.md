@@ -1,6 +1,6 @@
 # doom-thymer
 
-Vim motions, Emacs keys and Avy jumps for [Thymer Desktop](https://thymer.com/desktop) on Linux and macOS. No build step or Emacs installation required.
+Vim motions, Emacs keys and Avy jumps for [Thymer in desktop browsers](https://login.thymer.com/) and the [Linux and macOS apps](https://thymer.com/desktop). No build step or Emacs installation required.
 
 <p align="center">
   <picture>
@@ -11,14 +11,14 @@ Vim motions, Emacs keys and Avy jumps for [Thymer Desktop](https://thymer.com/de
 
 ## Install once per workspace
 
-Open **Settings → Plugins → Manage Plugins → Global Plugins**. If **doom-thymer** is already enabled, sign into the same workspace on the other computer. The plugin syncs with the workspace.
+Open **Settings → Plugins → Manage Plugins → Global Plugins**. If **doom-thymer** is already enabled, open the same workspace in your desktop browser or app. When Thymer switches to touch mode, it takes over editing. Switch back to desktop mode to start in `NORMAL`.
 
 Otherwise, a workspace admin can install it for everyone:
 
 - **From source:** choose **Add plugin → Create a plugin**. Paste [plugin.json](plugin.json) into **Configuration** and [plugin.js](plugin.js) into **Custom Code**. Leave **Custom CSS** empty. Choose **Preview**, then **Save**. To update, replace the code in that plugin.
-- **From a public URL:** choose **Add plugin → Install from URL** and paste `https://github.com/ryjm/doom-thymer`. Review the code before installing. Use **Check for updates** for later versions. Private repositories require the source method.
+- **From GitHub:** choose **Add plugin → Install from URL** and paste `https://github.com/ryjm/doom-thymer`. Review the code before installing. Use **Check for updates** for later versions.
 
-The optional [Linux keyboard profile](shortcuts.jsonc) changes app-wide shortcuts, including paste. Back up your shortcuts before applying it. Skip it on macOS.
+The optional [Linux desktop profile](shortcuts.jsonc) changes app-wide shortcuts, including paste. Back up your shortcuts before applying it. Skip it in a browser or on macOS.
 
 ## Try it
 
@@ -37,6 +37,8 @@ Click in a note and look for `NORMAL` in the status bar. Press `i` to type, `Esc
 | `Tab` or `za`, `zc`, `zo`, `zM`, `zR` | Toggle, close, open, close all, or open all folds |
 | `Space w h`, `Space w l` | Move left or right between panels. Left at the edge enters the sidebar. |
 | `j`, `k`, `Enter`, `Esc` in the sidebar | Browse without opening, open the highlighted entry, or return to the editor |
+
+Browsers can reserve shortcuts before Thymer sees them. Use `Space w` instead of `Ctrl+w` for panels and the arrow keys if `Ctrl+n` opens a new window. If your keyboard reports `AltGraph`, the plugin leaves that keystroke to Thymer.
 
 Pause after `Space`, `g s`, or `z` for the available keys. In Search, `Esc` moves from the query to the results. `/` returns to the query.
 
@@ -64,11 +66,13 @@ Quick chords work while typing, too. `jj` leaves Insert mode. If a letter pair t
 
 ## Compatibility and checks
 
-The plugin uses Thymer's internal editor and sidebar APIs. If a desktop update breaks movement, turn off **doom-thymer** in **Global Plugins** and report the app version, OS, mode, and key sequence.
+The plugin uses Thymer's internal editor and sidebar APIs. If an update breaks movement, turn off **doom-thymer** in **Global Plugins** and report the browser or app version, OS, mode, and key sequence.
 
 Run `node check.mjs` with Node.js 22+ and `curl` to validate the package and Linux profile. `--emacs` compares bindings with a running Doom server. `--hyprland FILE` checks a Hyprland Nix file instead of the live session.
 
-To test a synced install, enable **Read & Write** for the workspace in [Thymer's MCP settings](https://thymer.com/docs/ai-agents-and-cli/connect-an-ai-agent-with-mcp). Connect in Tool Mode on the default port, close any dialogs, and keep Thymer visible. Supply your workspace and a writable collection:
+To test in a browser, click the first line of a note with several lines. Press `j` to move down without typing, then `jl` together to show jump labels. Press `Esc` to cancel.
+
+To test the desktop app, enable **Read & Write** for the workspace in [Thymer's MCP settings](https://thymer.com/docs/ai-agents-and-cli/connect-an-ai-agent-with-mcp). Connect in Tool Mode on the default port, close any dialogs, and keep Thymer visible. Supply your workspace and a writable collection:
 
 ```sh
 node smoke.mjs "My workspace" "Notes"

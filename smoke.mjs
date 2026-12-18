@@ -27,16 +27,16 @@ async function request(name, args = {}) {
 }
 
 // Runs inside Thymer's temporary preview. Never send a key to another page.
-async function exercise(plugin, { record, report, first, second, third }) {
-    const output = await plugin.data.getLineItem(report);
-    const active = () => plugin.ui.getActivePanel();
+async function exercise(app, { record, report, first, second, third }) {
+    const output = await app.data.getLineItem(report);
+    const active = () => app.ui.getActivePanel();
     const frame = () => new Promise(requestAnimationFrame);
     const check = (ok, message) => { if (!ok) throw new Error(message); };
     try {
         check(!document.body.matches('.is-cmdpal-open, .is-modal-open'), 'Close the command palette or dialog first');
-        const panel = plugin.ui.getPanels().find(p => p.getActiveRecord()?.guid === record);
+        const panel = app.ui.getPanels().find(p => p.getActiveRecord()?.guid === record);
         check(panel, 'Scratch panel not found');
-        plugin.ui.setActivePanel(panel);
+        app.ui.setActivePanel(panel);
         await frame();
         // The split and plugin reload both animate. Neither caret coordinates
         // nor the active list view are stable until those transitions finish.
@@ -56,11 +56,14 @@ async function exercise(plugin, { record, report, first, second, third }) {
         const input = globalThis.g_virtual_input;
         function press(key, options) {
             check(active()?.getActiveRecord()?.guid === record && input.view === view && view.co(), 'Lost scratch focus');
-            input.$textarea.dispatchEvent(new KeyboardEvent('keydown', {
+            const event = new KeyboardEvent('keydown', {
                 key, bubbles: true, cancelable: true, composed: true, ...options,
-            }));
+            });
+            input.$textarea.dispatchEvent(event);
+            return event;
         }
-        check(plugin.state?.mode === 'NORMAL', 'Not in Normal mode');
+        const session = app.editing;
+        check(session?.state.mode === 'NORMAL', 'Not in Normal mode');
         press('j');
         check(on(second), 'j did not move down');
         press('Escape');
@@ -68,13 +71,27 @@ async function exercise(plugin, { record, report, first, second, third }) {
         check(on(first), 'k did not move up');
         press('Escape');
         press('i');
-        check(plugin.state.mode === 'INSERT', 'i did not enter Insert mode');
+        check(session.state.mode === 'INSERT', 'i did not enter Insert mode');
+        const symbol = press('∂', { altKey: true, code: 'KeyD', modifierAltGraph: true });
+        check(symbol.getModifierState('AltGraph'), 'This client cannot simulate AltGraph');
+        check(item.ki() === 11 && caret().W() === 0, 'AltGraph+D edited the note');
         press('f', { ctrlKey: true, code: 'KeyF' });
         check(caret().W() === 1, 'Ctrl+F did not move one character');
-        press(plugin.mac ? 'ƒ' : 'f', { altKey: true, code: 'KeyF' });
+        press(session.mac ? 'ƒ' : 'f', { altKey: true, code: 'KeyF' });
         check(caret().W() === 5, 'Alt+F did not reach the end of Alpha');
         press('Escape');
-        check(plugin.state.mode === 'NORMAL', 'Escape did not return to Normal mode');
+        check(session.state.mode === 'NORMAL', 'Escape did not return to Normal mode');
+        press('0');
+        press('v');
+        press('e');
+        await frame();
+        await frame();
+        const glyph = item.P(4).getBoundingClientRect();
+        const cursor = view.selection._caret.$caret.getBoundingClientRect();
+        check(!view.selection.isCollapsed() && glyph.width > 0 &&
+            Math.abs(cursor.left - glyph.left) < 1 && Math.abs(cursor.width - glyph.width) < 1,
+            'Visual cursor missed the last selected character');
+        press('Escape');
         press('0');
         press('x');
         check(item.In(0) === 'l', 'x did not delete the first character');
@@ -83,12 +100,12 @@ async function exercise(plugin, { record, report, first, second, third }) {
         press('j');
         press('l');
         const deadline = performance.now() + 3000;
-        while (plugin.jump && !plugin.jump.hints && performance.now() < deadline) await frame();
-        const target = plugin.jump?.targets?.find(t => t.item.state.guid === third);
-        check(target && plugin.jump.hints.root.isConnected, 'jl did not label the third line');
+        while (session.jump && !session.jump.hints && performance.now() < deadline) await frame();
+        const target = session.jump?.targets?.find(t => t.item.state.guid === third);
+        check(target && session.jump.hints.root.isConnected, 'jl did not label the third line');
         for (const key of target.code) press(key);
-        check(on(third) && !plugin.jump, 'Avy selected the wrong line');
-        await output.setSegments([{ type: 'text', text: plugin.mac ? 'pass macOS' : 'pass Linux' }]);
+        check(on(third) && !session.jump, 'Avy selected the wrong line');
+        await output.setSegments([{ type: 'text', text: session.mac ? 'pass macOS' : 'pass Linux' }]);
     } catch (error) {
         await output.setSegments([{ type: 'text', text: `fail: ${error.message}` }]);
     }
@@ -160,7 +177,7 @@ async function smoke() {
 
 try {
     const status = await smoke();
-    console.log(`${status}: j/k, Insert, Ctrl+F, Alt+F, Escape, delete, undo, Avy`);
+    console.log(`${status}: j/k, Insert, AltGraph, Ctrl+F, Alt+F, Escape, Visual, delete, undo, Avy`);
     console.log(`SHA-256 ${createHash('sha256').update(code).digest('hex')}`);
 } catch (error) {
     console.error(error.cause?.code === 'ECONNREFUSED'
