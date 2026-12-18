@@ -95,12 +95,8 @@ async function exercise(plugin, { record, report, first, second, third }) {
 }
 
 const readPlugin = () => call('get_plugin_code', { plugin: name });
-const installed = await readPlugin();
-assert(!installed.config.off, `${name} is disabled`);
-assert(installed.code === code, 'The installed plugin differs from this checkout. Sync or update it first.');
-const { guid: record } = await call('create_record', { collection, title: `Doom Editing test ${randomUUID()}` });
-assert(record, 'Could not create the scratch note');
-try {
+
+async function testNote(installed, record) {
     const add = async (content, after) => (await call('create_line_item', { record, type: 'text', content, after })).guid;
     const first = await add('Alpha bravo');
     const second = await add('Second line', first);
@@ -130,12 +126,34 @@ Plugin.prototype.onLoad = function () {
     }
     assert((await readPlugin()).code === code, 'Plugin changed during the test. Check the active preview.');
     assert(status !== 'Pending', 'Keep Thymer visible during the test');
+    if (status?.startsWith('fail:')) throw new Error(status.slice(6));
     assert.equal(status, `pass ${process.platform === 'darwin' ? 'macOS' : 'Linux'}`);
+    return status;
+}
+
+async function smoke() {
+    const installed = await readPlugin();
+    assert(!installed.config.off, `${name} is disabled`);
+    assert(installed.code === code, 'The installed plugin differs from this checkout. Sync or update it first.');
+    const { guid: record } = await call('create_record', { collection, title: `Doom Editing test ${randomUUID()}` });
+    assert(record, 'Could not create the scratch note');
+    try {
+        return await testNote(installed, record);
+    } finally {
+        const { panels } = await call('get_open_panels');
+        const scratch = panels.find(p => p.record_guid === record);
+        if (scratch) await call('close_panel', { panel: scratch.index });
+        await call('trash_record', { record });
+    }
+}
+
+try {
+    const status = await smoke();
     console.log(`${status}: j/k, Insert, Ctrl+F, Alt+F, Escape, delete, undo, Avy`);
     console.log(`SHA-256 ${createHash('sha256').update(code).digest('hex')}`);
-} finally {
-    const { panels } = await call('get_open_panels');
-    const scratch = panels.find(p => p.record_guid === record);
-    if (scratch) await call('close_panel', { panel: scratch.index });
-    await call('trash_record', { record });
+} catch (error) {
+    console.error(error.cause?.code === 'ECONNREFUSED'
+        ? 'No Thymer desktop server on port 13100. Open Settings → MCP (AI Agents) and connect in Tool Mode.'
+        : error.message);
+    process.exitCode = 1;
 }
