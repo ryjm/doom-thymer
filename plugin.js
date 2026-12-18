@@ -29,6 +29,49 @@ class Plugin extends AppPlugin {
                     translate: attr(data-doom-x px) attr(data-doom-y px);
                 }
             }
+
+            [data-plugin="doom-editing"][data-doom-avy] {
+                --avy-paper: var(--panel-bg-color, var(--color-bg-900));
+                --avy-accent: var(--color-primary-500, var(--link-color));
+                --avy-ink: light-dark(
+                    oklch(from var(--avy-accent) min(l, .36) min(c, .1) h),
+                    oklch(from var(--avy-accent) max(l, .86) min(c, .11) h)
+                );
+                position: fixed;
+                inset: 0;
+                z-index: 10001;
+                pointer-events: none;
+                overflow: hidden;
+                font: 400 13px/18px var(--font-mono);
+                font-variant-ligatures: none;
+                text-align: center;
+
+                & > span {
+                    position: absolute;
+                    color: color-mix(in srgb, var(--avy-ink) 90%, var(--avy-paper));
+                    background-color: color-mix(in srgb, var(--avy-accent) 18%, var(--avy-paper));
+                    outline: 1px solid color-mix(in srgb, var(--avy-accent) 52%, var(--avy-paper));
+                    outline-offset: -1px;
+                    border-radius: min(3px, var(--radius-normal));
+                    &::first-letter { color: var(--avy-ink); font-weight: 700; }
+                    &[data-compact] { border-radius: 1px; outline: none; }
+                }
+                &[data-narrowed] > span {
+                    background-color: var(--avy-ink);
+                    color: var(--avy-paper);
+                    outline: none;
+                    &::first-letter { color: inherit; }
+                }
+                @media (prefers-reduced-motion: no-preference) {
+                    &:not([data-narrowed]) > span {
+                        transition: background-color 110ms ease-out, outline-color 110ms ease-out;
+                        @starting-style {
+                            background-color: color-mix(in srgb, var(--avy-accent) 28%, var(--avy-paper));
+                            outline-color: var(--avy-ink);
+                        }
+                    }
+                }
+            }
         `);
         this.status = this.ui.addStatusBarItem({
             label: this.state.mode, tooltip: 'Toggle Evil editing (Ctrl+Z)', onClick: () => this.toggle(),
@@ -1161,7 +1204,7 @@ class Jump {
     close() {
         clearTimeout(this.timer);
         cancelAnimationFrame(this.frame);
-        this.layer?.remove();
+        this.hints?.root.remove();
         this.plugin.jump = null;
         this.plugin.pending('');
     }
@@ -1239,47 +1282,15 @@ class Jump {
                 n = Math.floor(n / alphabet.length);
             }
         }
-        const layer = this.layer = document.createElement('div');
-        layer.setAttribute('data-doom-avy', '');
-        layer.style.cssText = 'position:fixed;inset:0;pointer-events:none;overflow:hidden;z-index:10001';
-        layer.setAttribute('aria-label', 'Jump targets');
-        document.body.append(layer);
+        this.hints = new JumpHints(this.editor.view.$scroll_container, this.kind === 'line');
         this.render();
     }
 
     render() {
-        const hints = document.createDocumentFragment();
         const active = this.targets.filter(t => t.code.startsWith(this.prefix));
         if (!active.length) return this.close();
         if (active[0].code === this.prefix) return this.accept(active[0]);
-        const columns = active[0].code.length - this.prefix.length;
-        const width = columns * 8 + 3;
-        // Adjacent hits may be one glyph apart. Reveal one digit at a time there.
-        const crowded = new Set();
-        if (columns > 1) {
-            const sorted = [...active].sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
-            for (let i = 1; i < sorted.length; i++) {
-                const a = sorted[i - 1], b = sorted[i];
-                if (b.rect.top < a.rect.bottom && Math.abs(b.rect.left - a.rect.left) < width) {
-                    crowded.add(a);
-                    crowded.add(b);
-                }
-            }
-        }
-        for (const target of active) {
-            const { rect, code } = target;
-            const hint = document.createElement('span');
-            const label = code.slice(this.prefix.length);
-            hint.textContent = crowded.has(target) ? label[0] : label;
-            let left = rect.left;
-            if (this.kind === 'line') left -= width + 5;
-            hint.style.cssText = `position:absolute;left:${Math.max(0, Math.min(left, innerWidth - width))}px;
-                top:${rect.top + Math.max(0, (rect.height - 17) / 2)}px;
-                background:var(--text-hilite,#f3f6f0);color:var(--color-bg-900,#0c1715);
-                font:700 13px/17px var(--font-mono,monospace);padding:0 1px;border-radius:2px;`;
-            hints.append(hint);
-        }
-        this.layer.replaceChildren(hints);
+        this.hints.render(active, this.prefix.length);
     }
 
     accept(target) {
@@ -1295,6 +1306,74 @@ class Jump {
             state.head = { item, col: point, row: items.indexOf(item) - items.indexOf(state.anchor.item) };
             ed.visual(state);
         } else ed.goItem(item, point);
+    }
+}
+
+class JumpHints {
+    constructor(scroll, gutter) {
+        this.gutter = gutter;
+        const root = this.root = document.createElement('div');
+        root.dataset.plugin = 'doom-editing';
+        root.dataset.doomAvy = '';
+        root.setAttribute('aria-label', 'Jump targets');
+
+        // Measure the theme's monospace cell once, not once per target.
+        const cell = document.createElement('span');
+        cell.style.cssText = 'width:1ch;height:1lh';
+        root.append(cell);
+        document.body.append(root);
+        this.cell = cell.getBoundingClientRect();
+        this.bounds = scroll.getBoundingClientRect();
+    }
+
+    render(active, prefix) {
+        const { root, bounds, cell, gutter } = this;
+        const left = Math.max(0, Math.ceil(bounds.left));
+        const right = Math.min(innerWidth, Math.floor(bounds.right));
+        const top = Math.max(0, Math.ceil(bounds.top));
+        const bottom = Math.min(innerHeight, Math.floor(bounds.bottom));
+        const padding = gutter ? 6 : 3;
+        const width = Math.ceil((active[0].code.length - prefix) * cell.width) + padding;
+        const single = Math.ceil(cell.width) + padding;
+        const hints = document.createDocumentFragment();
+        root.toggleAttribute('data-narrowed', prefix > 0);
+
+        // Work back from the right edge. Where the full code would obscure
+        // the next match, show only the next key and use the available cell.
+        if (!gutter) active.sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
+        let rowStart = active.length, nextLeft, minimum;
+        for (let i = active.length - 1; i >= 0; i--) {
+            const { rect, code } = active[i];
+            const x = Math.round(rect.left);
+            if (i < rowStart) {
+                rowStart = i;
+                if (!gutter) {
+                    while (rowStart && active[rowStart - 1].rect.bottom > rect.top) rowStart--;
+                }
+                nextLeft = right;
+                minimum = Math.min(Math.ceil(cell.width) + 1, (right - left) / (i - rowStart + 1));
+            }
+            // Reserve room for narrow neighbors (e.g. consecutive i's in a
+            // proportional font) rather than stacking their labels at the edge.
+            const start = left + (i - rowStart) * minimum;
+            const room = nextLeft - Math.max(x, start);
+            const short = !gutter && room < width;
+            const size = short ? Math.max(minimum, Math.min(single, room)) : width;
+            const hint = document.createElement('span');
+            hint.textContent = short ? code[prefix] : code.slice(prefix);
+            hint.toggleAttribute('data-compact', size < single);
+            nextLeft = Math.max(start, Math.min(nextLeft - size, gutter ? x - size - 6 : x));
+            const y = Math.round(rect.top + (rect.height - cell.height) / 2);
+            hint.style.left = `${nextLeft}px`;
+            hint.style.top = `${Math.max(top, Math.min(bottom - cell.height, y))}px`;
+            hint.style.width = `${Math.max(size, cell.width)}px`;
+            if (size < cell.width) {
+                hint.style.transformOrigin = 'left';
+                hint.style.scale = `${size / cell.width} 1`;
+            }
+            hints.prepend(hint);
+        }
+        root.replaceChildren(hints);
     }
 }
 
