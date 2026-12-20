@@ -61,6 +61,13 @@ Press `Esc` if the sidebar still has focus. Use `gt` and `gT` to switch views. P
 | `o`, `i` | Open a record or edit a cell or card title |
 | `Tab`, `za`, `zc` / `zo`, `zM` / `zR` | Toggle a list group, close or open it, or fold or unfold all groups. `j` and `k` also reach collapsed groups. |
 
+<details>
+<summary>Switch from a table to a board and jump to a card</summary>
+
+<img src="media/collection-navigation.gif" width="640" alt="3j moves down three rows in the shot list. gt switches to the board, where j and l move between cards. The jl chord shows Avy labels, k selects First light, and gT returns to the table.">
+
+</details>
+
 In calendars, `h` and `l` move by day, `j` and `k` by week, and `Ctrl+d` and `Ctrl+u` by month. `t` returns to today. `o` opens the day's first record.
 
 ### Avy
