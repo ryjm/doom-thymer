@@ -6,22 +6,24 @@ class Plugin extends AppPlugin {
         if (!web && !mac && !classes.contains('is-desktop-linux')) return;
 
         // Thymer rewrites the caret's inline geometry on every paint.
+        // Paint over the glyph, not against the panel's compositing layer.
+        // With difference blending a black caret leaves every pixel unchanged.
         this.ui.injectCSS(`
             :where(html[data-device="desktop"]) .editor-panel.focused-component .listview-focus .listview-caret-self:not(.caret-inactive) {
                 border: none;
                 border-radius: 0;
-                box-shadow: none;
-                background: currentColor;
-                mix-blend-mode: difference;
+                box-shadow: inset 0 0 0 1px currentColor;
+                background: color-mix(in srgb, currentColor 50%, transparent);
+                mix-blend-mode: normal;
                 animation: none;
                 &[data-doom-cursor="bar"] {
                     width: 2px !important;
-                    mix-blend-mode: normal;
+                    background: currentColor;
+                    box-shadow: none;
                 }
                 &[data-doom-cursor^="hollow"] {
                     background: transparent;
                     box-shadow: inset 0 0 0 2px currentColor;
-                    mix-blend-mode: normal;
                 }
                 &[data-doom-cursor="hollow-end"] {
                     width: var(--doom-glyph-width) !important;
