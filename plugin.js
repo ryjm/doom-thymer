@@ -1236,12 +1236,14 @@ class EditingSession {
         } else if (action === 'top-left') target = panels[0];
         else if (action === 'bottom-right') target = panels.at(-1);
         else {
-            const rect = current.getElement()?.getBoundingClientRect();
-            if (!rect) return;
+            // getElement() measures scrolling content, not the pane. A long note
+            // can put its center far below the center of a neighboring table.
+            const rect = current._getPanel().node.getBoundingClientRect();
             let nearest = Infinity;
             for (const p of panels) {
-                const box = p.getElement()?.getBoundingClientRect();
-                if (!box || p === current) continue;
+                if (p === current) continue;
+                const box = p._getPanel().node.getBoundingClientRect();
+                if (!box.width || !box.height) continue;
                 // Panel edges can overlap during a split/focus animation.
                 const dx = box.left + box.width / 2 - rect.left - rect.width / 2;
                 const dy = box.top + box.height / 2 - rect.top - rect.height / 2;
