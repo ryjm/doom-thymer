@@ -37,10 +37,13 @@ Click in a note and look for `NORMAL` in the status bar. Press `i` to type, `Esc
 | `Tab` or `za`, `zc`, `zo`, `zM`, `zR` | Toggle, close, open, close all, or open all folds |
 | `Space w h`, `Space w l` | Move left or right between panels. Left at the edge enters the sidebar. |
 | `j`, `k`, `Enter`, `Esc` in the sidebar | Browse without opening, open the highlighted entry, or return to the editor |
+| `h` / `l`, `j` / `k` on page properties | Move between pills or rows. `k` above the top row reaches the title. `j` below the last row returns to the note. |
 
 Browsers can reserve shortcuts before Thymer sees them. Use `Space w` instead of `Ctrl+w` for panels and the arrow keys if `Ctrl+n` opens a new window. If your keyboard reports `AltGraph`, the plugin leaves that keystroke to Thymer.
 
 Pause after `Space`, `g s`, or `z` for the available keys. In Search, `Esc` moves from the query to the results. `/` returns to the query.
+
+From the title, properties, or backlinks, `gg` and `G` jump to the first and last lines of the note. On a property or title, `i` starts editing. In Tasks, `j` and `k` move between rows in Normal mode instead of scheduling a task.
 
 <details>
 <summary>Pause after <code>z</code> to find the fold commands</summary>

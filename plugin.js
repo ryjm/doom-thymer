@@ -283,27 +283,23 @@ class EditingSession {
         }
         const inEditor = e.target.id === 'virtualinput-wrapper';
         const component = !inEditor && globalThis.g_focusedComponent;
-        const groupButton = e.target.matches?.('.id--collection-list-group-toggle');
-        const navigation = component && (e.target === document.body || e.target === component.node || groupButton) &&
+        const canNavigate = component && e.target === document.activeElement &&
             !document.body.matches('.is-cmdpal-open, .is-modal-open, .is-ac-menu-open');
+        const navigation = canNavigate && (e.target === document.body || e.target === component.node ||
+            e.target.matches('.id--collection-list-group-toggle'));
         const sidebar = navigation && this.commandMode && component.node?.matches('.sidebar.focused-component') &&
             component.getActiveWorkspaceGuid() === this.workspaceGuid && !component.isCollapsed();
         if (this.jump?.side && (!sidebar || this.jump.side !== component)) this.jump.close();
         const collection = navigation && !sidebar && collectionView(component, this.workspaceGuid);
         if (this.jump?.collection && this.jump.collection !== collection) this.jump.close();
-        if (!inEditor && !sidebar && !collection &&
-            !(this.commandMode && e.target === document.activeElement && e.target.matches?.(backlinkControls))) {
-            if (e.key === 'Escape' || (e.ctrlKey && (e.key === '[' || e.key === 'g'))) {
-                if (e.target.matches?.('.query-input--field.is-collection-filter') &&
-                    component?.parent?.recordsView?.options.plugin.workspaceGuid === this.workspaceGuid &&
-                    !component.autocomplete && !document.body.matches('.is-modal-open, .is-cmdpal-open')) {
-                    component.parent.focusResults();
-                    this.consume(e);
-                    return;
-                }
-                if (NoteEditor.enterResults(this, e)) this.consume(e);
+        if (!inEditor && !sidebar && !collection) {
+            if (!canNavigate) return;
+            if ((e.key === 'Escape' || (e.ctrlKey && (e.key === '[' || e.key === 'g'))) &&
+                this.enterResults(component, e.target)) {
+                this.consume(e);
+                return;
             }
-            return;
+            if (e.target.isContentEditable || e.target.matches('input, textarea, select')) return;
         }
         try {
             const key = editorKey(e, this.mac);
@@ -312,7 +308,8 @@ class EditingSession {
                 return;
             }
             if (!inEditor) {
-                if (sidebar ? this.sidebarKey(component, key, e) : this.backlinkKey(key, e)) this.consume(e);
+                this.dispatching = true;
+                if (sidebar ? this.sidebarKey(component, key, e) : this.panelControlKey(component, key, e)) this.consume(e);
                 return;
             }
             const focus = NoteEditor.focusedView(this, e);
@@ -557,13 +554,120 @@ class EditingSession {
         return key === 'l' || key === 'w';
     }
 
-    backlinkKey(key, event) {
-        const target = event.target;
+    enterResults(component, field) {
+        if (!field.matches('.query-input--field') || component.autocomplete) return false;
         const panel = this.ui.getActivePanel();
-        const footer = panel?._getPanel?.().getBody().getPanelBodyComponent()?.backrefsFooter;
-        if (!footer?.node.contains(target) || !footer.hasFocus() ||
-            (footer.referencesCardMenuDropdown && !footer.referencesCardMenuDropdown.isDestroyed())) return false;
+        if (!panel?.getElement()?.contains(field)) return false;
+        const owner = component.parent;
+        if (owner?.recordsView?.options?.plugin?.workspaceGuid === this.workspaceGuid) {
+            owner.focusResults();
+            return true;
+        }
+        const tasks = owner?.queryInput === component && owner.node.matches('.tasks-view');
+        if (!tasks && panel.getType() !== 'search_panel') return false;
+        sendNavigationKey(field, 'ArrowDown');
+        return document.activeElement !== field;
+    }
 
+    panelControlKey(component, key, event) {
+        const target = event.target;
+        const panel = component._?.();
+        if (!panel || panel !== this.ui.getActivePanel()?._getPanel() ||
+            panel.getNavigation().workspaceGuid !== this.workspaceGuid) return false;
+        const body = panel.getBody().getPanelBodyComponent();
+        if (!body) return false;
+        const title = component === panel.getBars()?.getHeading()?.getTitle() &&
+            component.isFocusingTitle && !component.isEditingTitle;
+        const props = component === body.propseditor && !component.focusState.isEditing;
+        const toolbar = body.view?.viewClass?.toolbar;
+        const tasks = body === component && body.node.matches('.tasks-view');
+        const taskRow = tasks && target.closest('.tasks-view-row, .id--toggle-group');
+        const buttons = (component === toolbar || tasks) && target.matches('.records-view-toolbar-row button');
+        const backlinks = component === body.backrefsFooter && target.matches(backlinkControls) &&
+            component.hasFocus() && (!component.referencesCardMenuDropdown || component.referencesCardMenuDropdown.isDestroyed());
+        if (!title && !props && !taskRow && !buttons && !backlinks) return false;
+        if (key === 'C-z') {
+            if (!event.repeat) this.toggle();
+            return true;
+        }
+        if (!this.commandMode) return false;
+        if (this.view) this.reset();
+        const cancel = key === 'Escape' || key === 'C-[' || key === 'C-g';
+        if (backlinks && this.keys !== 'g') {
+            const exit = cancel && target.matches('.id--references-toggle');
+            if (this.keys || (!exit && key !== 'g' && key !== 'G')) return this.backlinkKey(component, key, event);
+        }
+
+        if (taskRow && this.windowKey(key, body)) return true;
+        if (taskRow && key === ' ') return false;
+        if (props && /^[1-9]\d*$/.test(this.keys + key)) {
+            this.pending(String(Math.min(100, Number(this.keys + key))), panelMap);
+            return true;
+        }
+        const prefix = this.keys;
+        const token = emacsKey(key);
+        const count = Number(prefix);
+        const sequence = prefix && !count ? `${prefix} ${token}` : token;
+        const command = panelMap.get(sequence);
+        if (command === null) {
+            if (!event.repeat) this.pending(sequence, panelMap);
+            return true;
+        }
+        if (prefix) this.pending('');
+        if (command && sequence !== 'g g') {
+            if (!event.repeat) this.command({ event }, command);
+            return true;
+        }
+        if (prefix && !count && !command) return true;
+
+        if (props && component.tableExpanded && key === 'Escape') return false;
+        const enterRows = buttons && controlMotions[key] === 'ArrowDown';
+        if (cancel || sequence === 'g g' || key === 'G' || enterRows) {
+            const end = key === 'G';
+            if (taskRow) {
+                if (cancel) return false;
+                sendNavigationKey(target, end ? 'End' : 'Home');
+            } else if (body.listview) {
+                if (end || (cancel && backlinks)) body.listview.Ps();
+                else body.listview.vn();
+            } else if (toolbar) {
+                // focusResults blurs the filter but leaves a toolbar button active.
+                if (buttons) target.blur();
+                toolbar.focusResults();
+                if (!cancel && !enterRows && collectionTypes.has(toolbar.recordsView.options.viewConfig.type)) {
+                    moveCollection(toolbar.recordsView, sequence, 1);
+                }
+            } else if (tasks) body._focusDefaultTarget();
+            else return false;
+            return true;
+        }
+        if (key === 'i' && (title || (props && component.hasPropertyRow(component.focusState.fieldId)))) {
+            if (!event.repeat) sendNavigationKey(target, 'Enter');
+            return true;
+        }
+        let arrow = controlMotions[key];
+        if (!arrow) return false;
+        // Skip the query input, or a held k starts typing into the filter.
+        if (taskRow && arrow === 'ArrowUp' && taskRow === body.navigationTargets[0] &&
+            !body.pagination.currentPageNr) {
+            body.node.querySelector('.records-view-switcher-button.is-active')?.focus();
+        } else if (props && (arrow === 'Home' || arrow === 'End')) {
+            if (arrow === 'Home') component.focusFirstRow();
+            else component.focusLastRow();
+        } else {
+            if (props && component._isTableVisible()) {
+                if (arrow === 'ArrowLeft') arrow = 'ArrowUp';
+                if (arrow === 'ArrowRight') arrow = 'ArrowDown';
+            }
+            for (let i = 0; i < (count || 1) && globalThis.g_focusedComponent === component; i++) {
+                sendNavigationKey(document.activeElement, arrow, event.repeat);
+            }
+        }
+        return true;
+    }
+
+    backlinkKey(footer, key, event) {
+        const target = event.target;
         const token = emacsKey(key);
         const sequence = this.keys ? `${this.keys} ${token}` : token;
         if (groupFolds.has(sequence)) {
@@ -580,10 +684,8 @@ class EditingSession {
         }
         // Cards handle j/k natively. Only the header needs arrow keys.
         if (target.matches('.id--references-toggle') && (key === 'j' || key === 'k')) {
-            const arrow = key === 'j' ? 'ArrowDown' : 'ArrowUp';
-            return !target.dispatchEvent(new KeyboardEvent('keydown', {
-                key: arrow, code: arrow, bubbles: true, cancelable: true, repeat: event.repeat,
-            }));
+            sendNavigationKey(target, controlMotions[key], event.repeat);
+            return true;
         }
         return false;
     }
@@ -842,12 +944,13 @@ class EditingSession {
             return true;
         }
         if (!ed) {
-            // Linked blocks display another note's text. Browse that text
-            // without treating it as editable or taking over the link menu.
-            if (mode === 'NORMAL' && NoteEditor.onLink(view.selection.Y())) return this.browse(view, key, e);
+            // References and non-text rows can be browsed but not edited as text.
+            const caret = view.selection.Y();
+            if (mode === 'NORMAL' && (NoteEditor.onLink(caret) || (caret && !caret.list_item.Se() && key !== 'i'))) {
+                return this.browse(view, key, e);
+            }
             if (this.commandMode && this.windowKey(key)) return true;
-            // A divider or a caret between spans still belongs to the note. Let
-            // Thymer navigate it, but never turn a motion into a new text item.
+            // A caret between spans still belongs to the note.
             if (!this.commandMode || e.ctrlKey || e.altKey || key.length !== 1) {
                 this.cancelPending();
                 return false;
@@ -2078,6 +2181,15 @@ for (const [state, map] of Object.entries(orgMaps)) {
     }
 }
 
+const controlMotions = {
+    h: 'ArrowLeft', b: 'ArrowLeft', l: 'ArrowRight', w: 'ArrowRight', k: 'ArrowUp', j: 'ArrowDown',
+    'C-p': 'ArrowUp', 'C-n': 'ArrowDown', '0': 'Home', '$': 'End',
+};
+
+function sendNavigationKey(target, key, repeat = false) {
+    target.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true, repeat }));
+}
+
 const backlinkControls = '.backrefs-footer :is(.id--references-toggle, .backref-source-heading, .id--references-card)';
 const groupFolds = new Map([
     ['TAB', 'toggle group'], ['C-i', 'toggle group'], ['<backtab>', 'toggle all'],
@@ -2133,11 +2245,9 @@ for (const [sequence, command] of orgMaps.NORMAL) {
 
 const collectionTypes = new Set(['list', 'table', 'board', 'gallery', 'calendar']);
 const collectionCards = '.collection-list-card[data-guid], .gallery-view-card[data-guid], .board-card[data-guid], .table-view-row[data-guid]';
-const collectionMap = new Map([...browseMap, ...groupFolds, ...windowMoves,
-    ['g g', 'first record'], ['g t', 'next view'], ['g T', 'previous view'],
-]);
+const panelMap = new Map([...windowMoves, ['g', null], ['g g', 'first line']]);
 // Only reuse commands that don't need a note selection or an editor view.
-const collectionCommands = new Set([
+const panelCommands = new Set([
     'helm-M-x', 'helm-buffers-list', '+helm/workspace-mini', 'helm-find-files', '+helm/projectile-find-file',
     '+default/find-in-notes', '+default/search-project', '+default/search-buffer', 'swiper',
     'previous-buffer', 'next-buffer', 'better-jumper-jump-backward', 'evil-switch-to-windows-last-buffer',
@@ -2145,11 +2255,14 @@ const collectionCommands = new Set([
     'ace-window', 'evil-quit', '+workspace/close-window-or-workspace', 'kill-current-buffer',
 ]);
 for (const [sequence, command] of orgMaps.NORMAL) {
-    if (!collectionCommands.has(command) || sequence.startsWith('C-x ')) continue;
+    if (!panelCommands.has(command) || sequence.startsWith('C-x ')) continue;
     const split = sequence.lastIndexOf(' ');
-    if (split > 0) collectionMap.set(sequence.slice(0, split), null);
-    collectionMap.set(sequence, command);
+    if (split > 0) panelMap.set(sequence.slice(0, split), null);
+    panelMap.set(sequence, command);
 }
+const collectionMap = new Map([...panelMap, ...browseMap, ...groupFolds,
+    ['g g', 'first record'], ['g t', 'next view'], ['g T', 'previous view'],
+]);
 
 function collectionView(component, workspace) {
     const panel = component?._?.();
@@ -2209,6 +2322,22 @@ function foldCollection(view, command) {
         if (target.isConnected && globalThis.g_focusedComponent === view &&
             document.activeElement === document.body && !view.focusedCardGuid) focusGroup(view, target);
     });
+}
+
+// Native ArrowUp focuses the filter above the first row. A held k would
+// start typing into it instead of stopping at the top of the collection.
+function firstCardRow(view) {
+    if (view.boardsView) {
+        const column = view.boardsView.getFocusedColumn();
+        return column && column.node.querySelector('.board-card')?.dataset.guid === column.focusedCardGuid;
+    }
+    if (!view.focusedCardGuid || view.pagination.currentPageNr) return false;
+    if (view.options.viewConfig.type !== 'gallery' || view.emphasizeFirstCard) {
+        return view.prevCardGuids[0] === view.focusedCardGuid;
+    }
+    const index = view.prevCardGuids.indexOf(view.focusedCardGuid);
+    const cards = view.node.querySelector(view.cardsContainerSelector());
+    return index < view.getCardLayoutMetrics(cards).columns;
 }
 
 function moveCollection(view, key, count) {
@@ -2278,8 +2407,7 @@ function moveCollection(view, key, count) {
     }
     const direction = dx ? (dx < 0 ? 'Left' : 'Right') : (dy < 0 ? 'Up' : 'Down');
     for (let i = 0; i < Math.abs(dx || dy); i++) {
-        if (dy < 0 && view.focusedCardGuid && view.focusedCardGuid === view.prevCardGuids?.[0] &&
-            !view.pagination.currentPageNr) break;
+        if (dy < 0 && firstCardRow(view)) break;
         const before = view.getSelectedRecord()?.guid;
         collectionKeypress(view, `Arrow${direction}`);
         if (view.getSelectedRecord()?.guid === before || document.activeElement.matches('input, textarea')) break;
@@ -2454,17 +2582,6 @@ const emacsMotions = {
 
 // Thymer positions are grapheme offsets, not JavaScript string indices.
 class NoteEditor {
-    static enterResults(plugin, event) {
-        const field = event.target;
-        if (field !== document.activeElement || !field.matches?.('.search-panel .query-input--field') ||
-            document.body.matches('.is-cmdpal-open, .is-modal-open, .is-ac-menu-open')) return false;
-        const panel = plugin.ui.getActivePanel();
-        if (panel?.getType() !== 'search_panel' || !panel.getElement()?.contains(field)) return false;
-        // Use the query control's own first-result behavior (including empty searches).
-        field.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
-        return document.activeElement?.id === 'virtualinput-wrapper';
-    }
-
     static editable(view) {
         return view.container?.xt?.() && !view.options?.disableTextEditing && typeof view.lo === 'function';
     }

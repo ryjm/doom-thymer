@@ -70,6 +70,24 @@ async function exercise(app, { record, report, first, second, third }) {
         press('k');
         check(on(first), 'k did not move up');
         press('Escape');
+        const props = view.editorPanel.propseditor;
+        if (props?.node.offsetHeight) {
+            // Holding k skips the chord delay and moves focus out of the textarea.
+            press('k', { repeat: true });
+            const title = panel._getPanel().getBars().getHeading().getTitle();
+            const targets = props._isTableVisible() ? props.propRows.length : props._getPillNavigationTargets().length;
+            check(targets ? props.hasFocus() : title.isFocusingTitle, 'k did not reach properties or title');
+            // Allow for the title and the add-property row in addition to the visible fields.
+            for (let n = 0; !view.co() && n < targets + 2; n++) {
+                check(active()?.getActiveRecord()?.guid === record && document.activeElement === document.body &&
+                    (props.hasFocus() && !props.focusState.isEditing || title.isFocusingTitle && !title.isEditingTitle),
+                    'Lost scratch header focus');
+                document.body.dispatchEvent(new KeyboardEvent('keydown', {
+                    key: 'j', code: 'KeyJ', bubbles: true, cancelable: true,
+                }));
+            }
+            check(view.co() && on(first), 'j did not return from the page header to the first line');
+        }
         press('i');
         check(session.state.mode === 'INSERT', 'i did not enter Insert mode');
         const symbol = press('∂', { altKey: true, code: 'KeyD', modifierAltGraph: true });
@@ -177,7 +195,7 @@ async function smoke() {
 
 try {
     const status = await smoke();
-    console.log(`${status}: j/k, Insert, AltGraph, Ctrl+F, Alt+F, Escape, Visual, delete, undo, Avy`);
+    console.log(`${status}: j/k, page header, Insert, AltGraph, Ctrl+F, Alt+F, Escape, Visual, delete, undo, Avy`);
     console.log(`SHA-256 ${createHash('sha256').update(code).digest('hex')}`);
 } catch (error) {
     console.error(error.cause?.code === 'ECONNREFUSED'
