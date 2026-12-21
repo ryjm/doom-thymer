@@ -2953,7 +2953,8 @@ class NoteEditor {
 
     static kind(item, col) {
         const ch = item.In(col);
-        return ch == null ? 'object' : /\s/u.test(ch) ? 'space' : /[\p{L}\p{N}_]/u.test(ch) ? 'word' : 'punct';
+        // Each embedded object is one word, even without a space between links.
+        return ch == null ? col : /\s/u.test(ch) ? 'space' : /[\p{L}\p{N}_]/u.test(ch) ? 'word' : 'punct';
     }
 
     wordRange(direction) {
@@ -3017,11 +3018,13 @@ class NoteEditor {
     }
 
     motion(motion, count, select, change = false) {
-        if (!select && NoteEditor.onLink(this.view.selection.Y())) {
-            // A whole link label can occupy one grapheme. Let Thymer step
-            // across its edges instead of clamping back onto that grapheme.
-            if (motion === 'h' || motion === 'l') return NoteEditor.navigate(this.view, this.event, motion, count);
-            if (motion === 'w' || motion === 'b' || motion === 'e') return this.linkWord(motion, count);
+        if (!select) {
+            // Crossing a row must work in both directions, including from plain text.
+            if (motion === 'w' || motion === 'b' || motion === 'e') return this.moveWord(motion, count);
+            if ((motion === 'h' || motion === 'l') &&
+                (NoteEditor.onLink(this.view.selection.Y()) || (motion === 'l' && this.col === this.length))) {
+                return NoteEditor.navigate(this.view, this.event, motion, count);
+            }
         }
         if (change && motion === 'w' && this.col < this.length && NoteEditor.kind(this.item, this.col) !== 'space') motion = 'e';
         const end = this.target(motion, count, this.point(), change);
@@ -3031,7 +3034,7 @@ class NoteEditor {
         this.span(Math.min(0, end.col - this.col), Math.max(0, end.col - this.col) + Number(inclusive));
     }
 
-    linkWord(motion, count) {
+    moveWord(motion, count) {
         let { item, col } = this;
         const backward = motion === 'b';
         for (let i = 0; i < count; i++) {
@@ -3044,7 +3047,7 @@ class NoteEditor {
             let next = backward ? item.ae : item.Ie;
             while (next && !NoteEditor.navigable(next)) next = backward ? next.ae : next.Ie;
             if (!next) {
-                col = backward ? 0 : item.ki();
+                col = backward ? 0 : Math.max(0, item.ki() - 1);
                 break;
             }
             item = next;

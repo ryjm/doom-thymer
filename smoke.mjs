@@ -27,7 +27,7 @@ async function request(name, args = {}) {
 }
 
 // Runs inside Thymer's temporary preview. Never send a key to another page.
-async function exercise(app, { record, report, first, second, third }) {
+async function exercise(app, { record, report, first, second, third, links, url }) {
     const output = await app.data.getLineItem(report);
     const active = () => app.ui.getActivePanel();
     const frame = () => new Promise(requestAnimationFrame);
@@ -123,6 +123,30 @@ async function exercise(app, { record, report, first, second, third }) {
         check(target && session.jump.hints.root.isConnected, 'jl did not label the third line');
         for (const key of target.code) press(key);
         check(on(third) && !session.jump, 'Avy selected the wrong line');
+        press('0');
+        press('2');
+        press('w');
+        check(on(links) && caret().W() === 0, '2w missed the page reference after plain text');
+        press('w');
+        check(on(links) && caret().W() === 1, 'w skipped the adjacent named link');
+        press('b');
+        check(on(links) && caret().W() === 0, 'b skipped the page reference');
+        press('e');
+        check(on(links) && caret().W() === 1, 'e skipped the adjacent named link');
+        press('w');
+        check(on(url) && caret().W() === 0, 'w missed the URL');
+        press('l');
+        check(on(url) && caret().W() === 1, 'l did not advance inside the URL');
+        press('h');
+        press('b');
+        check(on(links) && caret().W() === 1, 'b did not return to the last link');
+        press('0');
+        press('j');
+        check(on(url), 'j did not leave the reference');
+        press('k', { repeat: true });
+        check(on(links), 'k did not return from the URL');
+        press('b');
+        check(on(third) && caret().W() === 6, 'b did not return to plain text');
         await output.setSegments([{ type: 'text', text: session.mac ? 'pass macOS' : 'pass Linux' }]);
     } catch (error) {
         await output.setSegments([{ type: 'text', text: `fail: ${error.message}` }]);
@@ -141,8 +165,15 @@ async function testNote(call, installed, record) {
     const first = await add('Alpha bravo');
     const second = await add('Second line', first);
     const third = await add('Third line', second);
-    const report = await add('Pending', third);
-    const fixture = { record, report, first, second, third };
+    const address = 'https://example.org/path';
+    const links = (await call('create_line_item', { record, type: 'text', after: third, segments: [
+        { type: 'ref', text: record },
+        { type: 'linkobj', text: { link: address, title: 'Named link' } },
+    ] })).guid;
+    const url = (await call('create_line_item', { record, type: 'text', after: links,
+        segments: [{ type: 'link', text: address }] })).guid;
+    const report = await add('Pending', url);
+    const fixture = { record, report, first, second, third, links, url };
     assert(Object.values(fixture).every(Boolean), 'Incomplete scratch note');
     await call('create_panel', { record });
     const preview = `${code}\nconst load = Plugin.prototype.onLoad;
@@ -195,7 +226,7 @@ async function smoke() {
 
 try {
     const status = await smoke();
-    console.log(`${status}: j/k, page header, Insert, AltGraph, Ctrl+F, Alt+F, Escape, Visual, delete, undo, Avy`);
+    console.log(`${status}: j/k, page header, Insert, AltGraph, Ctrl+F, Alt+F, Escape, Visual, delete, undo, Avy, links`);
     console.log(`SHA-256 ${createHash('sha256').update(code).digest('hex')}`);
 } catch (error) {
     console.error(error.cause?.code === 'ECONNREFUSED'
