@@ -54,8 +54,13 @@ async function exercise(app, { record, destination, report, first, second, third
         const caret = () => view.selection.Y();
         const on = id => caret().list_item.state.guid === id;
         const input = globalThis.g_virtual_input;
-        function press(key, options) {
-            check(active()?.getActiveRecord()?.guid === record && input.view === view && view.co(), 'Lost scratch focus');
+        function focusedPage(page) {
+            const current = active();
+            return current?.getId() === panel.getId() && current.getActiveRecord()?.guid === page &&
+                input.view?.co() && input.view === current._getPanel().getBody().getPanelBodyComponent().listview;
+        }
+        function press(key, options, page = record) {
+            check(focusedPage(page), 'Lost scratch focus');
             const event = new KeyboardEvent('keydown', {
                 key, bubbles: true, cancelable: true, composed: true, ...options,
             });
@@ -182,10 +187,14 @@ async function exercise(app, { record, destination, report, first, second, third
         view.setSelectionRange(ref, ref);
         press('e');
         press('Enter');
-        const until = performance.now() + 3000;
-        while (active()?.getActiveRecord()?.guid !== destination && performance.now() < until) await frame();
-        check(active()?.getId() === panel.getId() && active().getActiveRecord()?.guid === destination,
-            'Enter at the link end did not open the referenced page in the same panel');
+        async function expectPage(page, message) {
+            const until = performance.now() + 3000;
+            while (!focusedPage(page) && performance.now() < until) await frame();
+            check(focusedPage(page), message);
+        }
+        await expectPage(destination, 'Enter did not open the referenced page in the same panel');
+        press('o', { code: 'KeyO', ctrlKey: true }, destination);
+        await expectPage(record, 'Ctrl+O did not return from the blank page to the source note');
         await output.setSegments([{ type: 'text', text: session.mac ? 'pass macOS' : 'pass Linux' }]);
     } catch (error) {
         await output.setSegments([{ type: 'text', text: `fail: ${error.message}` }]);

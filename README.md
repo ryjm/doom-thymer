@@ -32,6 +32,7 @@ Click in a note and look for `NORMAL` in the status bar. Press `i` to type, `Esc
 | --- | --- |
 | `h j k l`, `w b e`, `gg`, `G` | Move by character, line, word, or document. `3j` moves down three lines. |
 | `Enter` in Normal mode | Follow a page link in the current panel, open a web link, or move down on plain text |
+| `Ctrl+o` in Normal mode | Go back to the previous page in the current panel |
 | `v`, `V`, `d`, `y`, `p`, `u`, `Ctrl+r` | Select text or lines, delete, copy, paste, undo, redo |
 | `Ctrl+n/p`, `Ctrl+a/e`, `Alt+f/b` | Move by line, to line ends, or by word in Insert or Emacs mode |
 | `Space n p` | Turn selected text on one line into a page |

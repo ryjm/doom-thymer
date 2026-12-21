@@ -593,7 +593,7 @@ class EditingSession {
         if (!this.commandMode) return false;
         if (this.view) this.reset();
         const cancel = key === 'Escape' || key === 'C-[' || key === 'C-g';
-        if (backlinks && this.keys !== 'g') {
+        if (backlinks && this.keys !== 'g' && panelMap.get(key) !== 'better-jumper-jump-backward') {
             const exit = cancel && target.matches('.id--references-toggle');
             if (this.keys || (!exit && key !== 'g' && key !== 'G')) return this.backlinkKey(component, key, event);
         }
@@ -918,11 +918,18 @@ class EditingSession {
     }
 
     handle(view, key, e) {
-        if (key === 'Enter' && !e.shiftKey && this.state.mode === 'NORMAL' && !this.keys &&
-            !view.editorPanel.focusSearchResult && view.selection.isCollapsed() &&
-            NoteEditor.followLink(view, e.repeat)) return true;
-        if (this.readOnly) return this.browse(view, key, e);
         const { mode } = this.state;
+        if (mode === 'NORMAL' && !this.keys) {
+            // Panel history works even when the destination has no editable line.
+            const command = orgMaps.NORMAL.get(key);
+            if (command === 'better-jumper-jump-backward') {
+                if (!e.repeat) this.command({ event: e }, command);
+                return true;
+            }
+            if (key === 'Enter' && !e.shiftKey && !view.editorPanel.focusSearchResult &&
+                view.selection.isCollapsed() && NoteEditor.followLink(view, e.repeat)) return true;
+        }
+        if (this.readOnly) return this.browse(view, key, e);
         const insert = mode === 'INSERT' || mode === 'EMACS';
         if (key === 'C-z') {
             if (!e.repeat) this.toggle();
