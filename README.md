@@ -31,6 +31,7 @@ Click in a note and look for `NORMAL` in the status bar. Press `i` to type, `Esc
 | Keys | Action |
 | --- | --- |
 | `h j k l`, `w b e`, `gg`, `G` | Move by character, line, word, or document. `3j` moves down three lines. |
+| `Enter` in Normal mode | Follow a page link in the current panel, open a web link, or move down on plain text |
 | `v`, `V`, `d`, `y`, `p`, `u`, `Ctrl+r` | Select text or lines, delete, copy, paste, undo, redo |
 | `Ctrl+n/p`, `Ctrl+a/e`, `Alt+f/b` | Move by line, to line ends, or by word in Insert or Emacs mode |
 | `Space n p` | Turn selected text on one line into a page |
@@ -102,4 +103,4 @@ To test the desktop app, enable **Read & Write** for the workspace in [Thymer's 
 node smoke.mjs "My workspace" "Notes"
 ```
 
-The test checks the installed code against this checkout, runs keystrokes in a temporary preview, restores the original code and moves the test note to Trash. Don't type during the test. Disconnect MCP afterward if you enabled it only for this check.
+The test checks the installed code against this checkout, runs keystrokes in a temporary preview, follows a link between two test notes, restores the original code and moves both notes to Trash. Don't type during the test. Disconnect MCP afterward if you enabled it only for this check.

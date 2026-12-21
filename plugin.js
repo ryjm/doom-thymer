@@ -918,6 +918,9 @@ class EditingSession {
     }
 
     handle(view, key, e) {
+        if (key === 'Enter' && !e.shiftKey && this.state.mode === 'NORMAL' && !this.keys &&
+            !view.editorPanel.focusSearchResult && view.selection.isCollapsed() &&
+            NoteEditor.followLink(view, e.repeat)) return true;
         if (this.readOnly) return this.browse(view, key, e);
         const { mode } = this.state;
         const insert = mode === 'INSERT' || mode === 'EMACS';
@@ -2615,6 +2618,30 @@ class NoteEditor {
         if (caret.list_item.isRef() || caret.list_item.state.type === 'linkbtn') return true;
         const type = caret.wd()?.fe();
         return type === 'ref' || type === 'link' || type === 'linkobj';
+    }
+
+    static followLink(view, repeat) {
+        const caret = view.selection.Y();
+        if (!caret) return false;
+        // At a shared edge, prefer the span selected by the motion. A nearby
+        // reference returned by wd() can belong to the preceding character.
+        const span = caret.linespan ?? caret.wd();
+        const type = span?.fe();
+        if (type === 'link' || type === 'linkobj') {
+            const anchor = span.$node;
+            if (!repeat && anchor instanceof HTMLAnchorElement && anchor.hasAttribute('href') &&
+                /^(https?:|ftp:|mailto:|tel:|sms:)$/.test(anchor.protocol)) {
+                window.open(anchor.href, '_blank', 'noopener,noreferrer');
+            }
+            return true;
+        }
+        const item = caret.list_item;
+        if (type !== 'ref' && !item.isRef()) return false;
+        if (repeat || (type === 'ref' ? span.Jt() : item.Jt())) return true;
+        const target = type === 'ref' ? span.mi() : item.U().guid;
+        const guid = typeof target === 'string' ? target : target.guid;
+        view.editorPanel._().openItemWithHighlight(guid, false, target.viewId);
+        return true;
     }
 
     static directions = { h: 'nav.left', j: 'nav.down', k: 'nav.up', l: 'nav.right' };

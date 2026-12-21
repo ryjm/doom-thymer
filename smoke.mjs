@@ -27,7 +27,7 @@ async function request(name, args = {}) {
 }
 
 // Runs inside Thymer's temporary preview. Never send a key to another page.
-async function exercise(app, { record, report, first, second, third, links, url, heading }) {
+async function exercise(app, { record, destination, report, first, second, third, links, url, heading }) {
     const output = await app.data.getLineItem(report);
     const active = () => app.ui.getActivePanel();
     const frame = () => new Promise(requestAnimationFrame);
@@ -69,6 +69,11 @@ async function exercise(app, { record, report, first, second, third, links, url,
         press('Escape');
         press('k');
         check(on(first), 'k did not move up');
+        press('Escape');
+        press('Enter');
+        check(on(second), 'Enter on plain text did not move down');
+        press('k');
+        check(on(first), 'k did not return after Enter');
         press('Escape');
         const props = view.editorPanel.propseditor;
         if (props?.node.offsetHeight) {
@@ -173,6 +178,14 @@ async function exercise(app, { record, report, first, second, third, links, url,
         press('d');
         press('e');
         check(line.ki() === 12 && line.In(0) === ' ' && line.In(1) === 'i', 'de deleted text after the reference');
+        const ref = line.P(10);
+        view.setSelectionRange(ref, ref);
+        press('e');
+        press('Enter');
+        const until = performance.now() + 3000;
+        while (active()?.getActiveRecord()?.guid !== destination && performance.now() < until) await frame();
+        check(active()?.getId() === panel.getId() && active().getActiveRecord()?.guid === destination,
+            'Enter at the link end did not open the referenced page in the same panel');
         await output.setSegments([{ type: 'text', text: session.mac ? 'pass macOS' : 'pass Linux' }]);
     } catch (error) {
         await output.setSegments([{ type: 'text', text: `fail: ${error.message}` }]);
@@ -185,7 +198,7 @@ function resolve(items, value, kind) {
     return matches[0];
 }
 
-async function testNote(call, installed, record) {
+async function testNote(call, installed, record, destination) {
     const readPlugin = () => call('get_plugin_code', { plugin: installed.guid });
     const add = async (content, after) => (await call('create_line_item', { record, type: 'text', content, after })).guid;
     const first = await add('Alpha bravo');
@@ -200,10 +213,10 @@ async function testNote(call, installed, record) {
         segments: [{ type: 'link', text: address }] })).guid;
     const heading = (await call('create_line_item', { record, type: 'heading', after: url, segments: [
         { type: 'ref', text: record }, { type: 'text', text: ' in text (' },
-        { type: 'ref', text: record }, { type: 'text', text: ')' },
+        { type: 'ref', text: destination }, { type: 'text', text: ')' },
     ] })).guid;
     const report = await add('Pending', heading);
-    const fixture = { record, report, first, second, third, links, url, heading };
+    const fixture = { record, destination, report, first, second, third, links, url, heading };
     assert(Object.values(fixture).every(Boolean), 'Incomplete scratch note');
     await call('create_panel', { record });
     const preview = `${code}\nconst load = Plugin.prototype.onLoad;
@@ -244,13 +257,17 @@ async function smoke() {
     const collection = resolve(collections, collectionName, 'collection').guid;
     const { guid: record } = await call('create_record', { collection, title: `${name} test ${randomUUID()}` });
     assert(record, 'Could not create the scratch note');
+    let destination;
     try {
-        return await testNote(call, installed, record);
+        destination = (await call('create_record', { collection, title: `${name} target ${randomUUID()}` })).guid;
+        assert(destination, 'Could not create the link destination');
+        return await testNote(call, installed, record, destination);
     } finally {
         const { panels } = await call('get_open_panels');
-        const scratch = panels.find(p => p.record_guid === record);
+        const scratch = panels.find(p => p.record_guid === record || (destination && p.record_guid === destination));
         if (scratch) await call('close_panel', { panel: scratch.index });
         await call('trash_record', { record });
+        if (destination) await call('trash_record', { record: destination });
     }
 }
 
