@@ -2951,6 +2951,10 @@ class NoteEditor {
         else this.select(a.st().first_pos, b.st().last_pos);
     }
 
+    static embedded(item, col) {
+        return col < item.ki() && item.In(col) == null;
+    }
+
     static kind(item, col) {
         const ch = item.In(col);
         // Each embedded object is one word, even without a space between links.
@@ -2978,7 +2982,7 @@ class NoteEditor {
         this.span(left - this.col, right - this.col);
     }
 
-    target(motion, count, point = this.point(), change = false) {
+    target(motion, count, point = this.point(), includeCurrent = false) {
         let { item, col, row = 0 } = point;
         const length = item.ki();
         const kind = i => NoteEditor.kind(item, i);
@@ -3001,7 +3005,7 @@ class NoteEditor {
                 const group = col && kind(col - 1);
                 while (col && kind(col - 1) === group) col--;
             } else if (motion === 'w' || motion === 'e') {
-                if (motion === 'e' && col < length && !(change && i === 0)) col++;
+                if (motion === 'e' && col < length && !(includeCurrent && i === 0)) col++;
                 if (motion === 'e') while (col < length && kind(col) === 'space') col++;
                 const group = col < length && kind(col);
                 while (col < length && kind(col) === group) col++;
@@ -3027,7 +3031,8 @@ class NoteEditor {
             }
         }
         if (change && motion === 'w' && this.col < this.length && NoteEditor.kind(this.item, this.col) !== 'space') motion = 'e';
-        const end = this.target(motion, count, this.point(), change);
+        const includeCurrent = change || (motion === 'e' && NoteEditor.embedded(this.item, this.col));
+        const end = this.target(motion, count, this.point(), includeCurrent);
         if (!end) return;
         if (!select) return this.goto(Math.min(end.col, Math.max(0, this.length - 1)));
         const inclusive = motion === 'e' || /^[fFtT]/.test(motion);
@@ -3037,6 +3042,12 @@ class NoteEditor {
     moveWord(motion, count) {
         let { item, col } = this;
         const backward = motion === 'b';
+        // The right edge shares a column with the next glyph. Resume from
+        // the object itself so repeated e and counted e visit the same ends.
+        if (motion === 'e') {
+            if (col > 0 && this.view.selection.Y().grapheme_offset && NoteEditor.embedded(item, col - 1)) col--;
+            else if (NoteEditor.embedded(item, col)) count--;
+        }
         for (let i = 0; i < count; i++) {
             const end = this.target(motion, 1, { item, col });
             if (backward ? end.col < col : end.col > col && end.col < item.ki()) {
@@ -3058,7 +3069,8 @@ class NoteEditor {
                 while (col < item.ki() && NoteEditor.kind(item, col) === 'space') col++;
             }
         }
-        this.goItem(item, col);
+        if (motion === 'e' && NoteEditor.embedded(item, col)) this.select(item.P(col + 1, 'R'));
+        else this.goItem(item, col);
     }
 
     visual({ mode, anchor, head }) {

@@ -27,7 +27,7 @@ async function request(name, args = {}) {
 }
 
 // Runs inside Thymer's temporary preview. Never send a key to another page.
-async function exercise(app, { record, report, first, second, third, links, url }) {
+async function exercise(app, { record, report, first, second, third, links, url, heading }) {
     const output = await app.data.getLineItem(report);
     const active = () => app.ui.getActivePanel();
     const frame = () => new Promise(requestAnimationFrame);
@@ -132,7 +132,9 @@ async function exercise(app, { record, report, first, second, third, links, url 
         press('b');
         check(on(links) && caret().W() === 0, 'b skipped the page reference');
         press('e');
-        check(on(links) && caret().W() === 1, 'e skipped the adjacent named link');
+        check(on(links) && caret().W() === 1 && caret().linespan.fe() === 'ref', 'e missed the end of the reference');
+        press('e');
+        check(on(links) && caret().W() === 2 && caret().linespan.fe() === 'linkobj', 'e missed the end of the named link');
         press('w');
         check(on(url) && caret().W() === 0, 'w missed the URL');
         press('l');
@@ -147,6 +149,30 @@ async function exercise(app, { record, report, first, second, third, links, url 
         check(on(links), 'k did not return from the URL');
         press('b');
         check(on(third) && caret().W() === 6, 'b did not return to plain text');
+        const line = view.getItems().find(i => i.state.guid === heading);
+        view.setSelectionRange(line.P(0), line.P(0));
+        press('e');
+        check(on(heading) && caret().W() === 1 && caret().linespan.fe() === 'ref', 'e skipped a leading reference before prose');
+        press('e');
+        check(on(heading) && caret().W() === 3, 'second e missed the following word');
+        press('0');
+        press('2');
+        press('e');
+        check(on(heading) && caret().W() === 3, '2e disagreed with two e motions');
+        const open = line.P(10);
+        view.setSelectionRange(open, open);
+        press('e');
+        check(on(heading) && caret().W() === 12 && caret().linespan.fe() === 'ref', 'e missed the enclosed reference');
+        press('e');
+        check(on(heading) && caret().W() === 12 && caret().linespan.fe() === 'text', 'e skipped the closing parenthesis');
+        view.setSelectionRange(open, open);
+        press('2');
+        press('e');
+        check(on(heading) && caret().W() === 12 && caret().linespan.fe() === 'text', '2e missed the closing parenthesis');
+        press('0');
+        press('d');
+        press('e');
+        check(line.ki() === 12 && line.In(0) === ' ' && line.In(1) === 'i', 'de deleted text after the reference');
         await output.setSegments([{ type: 'text', text: session.mac ? 'pass macOS' : 'pass Linux' }]);
     } catch (error) {
         await output.setSegments([{ type: 'text', text: `fail: ${error.message}` }]);
@@ -172,8 +198,12 @@ async function testNote(call, installed, record) {
     ] })).guid;
     const url = (await call('create_line_item', { record, type: 'text', after: links,
         segments: [{ type: 'link', text: address }] })).guid;
-    const report = await add('Pending', url);
-    const fixture = { record, report, first, second, third, links, url };
+    const heading = (await call('create_line_item', { record, type: 'heading', after: url, segments: [
+        { type: 'ref', text: record }, { type: 'text', text: ' in text (' },
+        { type: 'ref', text: record }, { type: 'text', text: ')' },
+    ] })).guid;
+    const report = await add('Pending', heading);
+    const fixture = { record, report, first, second, third, links, url, heading };
     assert(Object.values(fixture).every(Boolean), 'Incomplete scratch note');
     await call('create_panel', { record });
     const preview = `${code}\nconst load = Plugin.prototype.onLoad;
