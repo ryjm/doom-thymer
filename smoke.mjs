@@ -27,7 +27,7 @@ async function request(name, args = {}) {
 }
 
 // Runs inside Thymer's temporary preview. Never send a key to another page.
-async function exercise(app, { record, destination, report, first, second, third, links, url, heading }) {
+async function exercise(app, { record, destination, report, first, second, third, links, url, block, child, heading }) {
     const output = await app.data.getLineItem(report);
     const active = () => app.ui.getActivePanel();
     const frame = () => new Promise(requestAnimationFrame);
@@ -67,6 +67,13 @@ async function exercise(app, { record, destination, report, first, second, third
             input.$textarea.dispatchEvent(event);
             return event;
         }
+        function pressPanelJ() {
+            check(active()?.getId() === panel.getId() && active().getActiveRecord()?.guid === record &&
+                document.activeElement === document.body, 'Lost scratch panel focus');
+            document.body.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'j', code: 'KeyJ', bubbles: true, cancelable: true,
+            }));
+        }
         const session = app.editing;
         check(session?.state.mode === 'NORMAL', 'Not in Normal mode');
         press('j');
@@ -89,12 +96,9 @@ async function exercise(app, { record, destination, report, first, second, third
             check(targets ? props.hasFocus() : title.isFocusingTitle, 'k did not reach properties or title');
             // Allow for the title and the add-property row in addition to the visible fields.
             for (let n = 0; !view.co() && n < targets + 2; n++) {
-                check(active()?.getActiveRecord()?.guid === record && document.activeElement === document.body &&
-                    (props.hasFocus() && !props.focusState.isEditing || title.isFocusingTitle && !title.isEditingTitle),
+                check(props.hasFocus() && !props.focusState.isEditing || title.isFocusingTitle && !title.isEditingTitle,
                     'Lost scratch header focus');
-                document.body.dispatchEvent(new KeyboardEvent('keydown', {
-                    key: 'j', code: 'KeyJ', bubbles: true, cancelable: true,
-                }));
+                pressPanelJ();
             }
             check(view.co() && on(first), 'j did not return from the page header to the first line');
         }
@@ -159,6 +163,37 @@ async function exercise(app, { record, destination, report, first, second, third
         check(on(links), 'k did not return from the URL');
         press('b');
         check(on(third) && caret().W() === 6, 'b did not return to plain text');
+
+        const note = view.getItems().find(i => i.state.guid === block);
+        const start = note.firstChild().P(0);
+        view.setSelectionRange(start, start);
+        press('z');
+        press('c');
+        check(on(block) && note.is_folded, 'zc did not close the enclosing note');
+        press('0');
+        press('l');
+        check(on(block) && caret().lr === 'E', 'l missed the end of the folded preview');
+        press('h');
+        check(on(block) && caret().lr === 'B', 'h missed the start of the folded preview');
+        press('w');
+        check(on(heading) && note.is_folded, 'w did not skip the hidden text');
+        press('b');
+        check(on(block), 'b skipped the folded preview');
+        press('z');
+        press('o');
+        check(on(child) && !note.is_folded, 'zo did not enter the first line of the note');
+        press('Tab');
+        check(on(block) && note.is_folded, 'Tab did not close the note');
+        // With the editor still selected, detach the text input as Thymer does on blur.
+        view.$t();
+        pressPanelJ();
+        check(focusedPage(record) && on(heading) && note.is_folded, 'First j after blur did not move past the closed note');
+        press('k', { repeat: true });
+        check(on(block), 'k skipped the folded note');
+        press('z');
+        press('a');
+        check(on(child) && !note.is_folded, 'za did not reopen the note');
+
         const line = view.getItems().find(i => i.state.guid === heading);
         view.setSelectionRange(line.P(0), line.P(0));
         press('e');
@@ -220,12 +255,14 @@ async function testNote(call, installed, record, destination) {
     ] })).guid;
     const url = (await call('create_line_item', { record, type: 'text', after: links,
         segments: [{ type: 'link', text: address }] })).guid;
-    const heading = (await call('create_line_item', { record, type: 'heading', after: url, segments: [
+    const block = (await call('create_line_item', { record, type: 'block', block_style: 'note', after: url })).guid;
+    const child = (await call('create_line_item', { record, type: 'text', parent: block, content: 'Status: ready' })).guid;
+    const heading = (await call('create_line_item', { record, type: 'heading', after: block, segments: [
         { type: 'ref', text: record }, { type: 'text', text: ' in text (' },
         { type: 'ref', text: destination }, { type: 'text', text: ')' },
     ] })).guid;
     const report = await add('Pending', heading);
-    const fixture = { record, destination, report, first, second, third, links, url, heading };
+    const fixture = { record, destination, report, first, second, third, links, url, block, child, heading };
     assert(Object.values(fixture).every(Boolean), 'Incomplete scratch note');
     await call('create_panel', { record });
     const preview = `${code}\nconst load = Plugin.prototype.onLoad;
@@ -282,7 +319,7 @@ async function smoke() {
 
 try {
     const status = await smoke();
-    console.log(`${status}: j/k, page header, Insert, AltGraph, Ctrl+F, Alt+F, Escape, Visual, delete, undo, Avy, links`);
+    console.log(`${status}: j/k, page header, Insert, AltGraph, Ctrl+F, Alt+F, Escape, Visual, delete, undo, Avy, folded notes, links`);
     console.log(`SHA-256 ${createHash('sha256').update(code).digest('hex')}`);
 } catch (error) {
     console.error(error.cause?.code === 'ECONNREFUSED'

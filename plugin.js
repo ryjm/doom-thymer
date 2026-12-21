@@ -314,14 +314,8 @@ class EditingSession {
             }
             const focus = NoteEditor.focusedView(this, e);
             if (!focus) return this.cancelPending();
-            const { view, readOnly } = focus;
-            if (this.view !== view || this.readOnly !== readOnly) {
-                this.reset();
-                this.view = view;
-                this.readOnly = readOnly;
-            }
             this.dispatching = true;
-            if (this.dispatch(view, key, e)) this.consume(e);
+            if (this.dispatch(focus, key, e)) this.consume(e);
         } catch (error) {
             // A changed host contract must not leave a partly working command mode active.
             this.listeners.abort();
@@ -576,6 +570,16 @@ class EditingSession {
             panel.getNavigation().workspaceGuid !== this.workspaceGuid) return false;
         const body = panel.getBody().getPanelBodyComponent();
         if (!body) return false;
+        // A folded preview can retain panel focus after Thymer detaches its
+        // textarea. Reconnect only that editor, never a field or a popup.
+        if (component === body && target === document.body && panel.getType() === 'edit_panel' &&
+            this.commandMode && !globalThis.g_virtual_input?.view) {
+            const view = body.getLastActiveListView() ?? body.listview;
+            if (NoteEditor.foldedBlock(view?.selection.Y()?.list_item) && !view.Ze()?.dropdown) {
+                view.de();
+                return view.co() && this.dispatch({ view, readOnly: !NoteEditor.editable(view) }, key, event);
+            }
+        }
         const title = component === panel.getBars()?.getHeading()?.getTitle() &&
             component.isFocusingTitle && !component.isEditingTitle;
         const props = component === body.propseditor && !component.focusState.isEditing;
@@ -712,7 +716,12 @@ class EditingSession {
         if (NoteEditor.editable(ed.view) && ed.view.selection.nr() && ed.item.ki() === ed.length) this.normal(ed, key);
     }
 
-    dispatch(view, key, event) {
+    dispatch({ view, readOnly }, key, event) {
+        if (this.view !== view || this.readOnly !== readOnly) {
+            this.reset();
+            this.view = view;
+            this.readOnly = readOnly;
+        }
         if (this.jump) {
             this.jump.input(key, event.repeat);
             return true;
@@ -865,9 +874,9 @@ class EditingSession {
         if (search.focusSearchResult && key === ' ') return false;
         const token = emacsKey(key);
         const sequence = this.keys ? `${this.keys} ${token}` : token;
-        if (search.focusSearchResult && groupFolds.has(sequence)) {
-            const group = NoteEditor.resultGroup(ed.item);
-            if (group) {
+        if (groupFolds.has(sequence)) {
+            const group = search.focusSearchResult && NoteEditor.resultGroup(ed.item);
+            if (group || NoteEditor.foldedBlock(ed.item)) {
                 if (event.repeat) return true;
                 const command = groupFolds.get(sequence);
                 this.pending(command ? '' : sequence, groupFolds);
@@ -904,7 +913,11 @@ class EditingSession {
             case 'C-y': case 'C-e':
                 ed.scrollLine(key === 'C-y' ? 'evil-scroll-line-up' : 'evil-scroll-line-down'); break;
             case 'h': case 'l': case 'w': case 'b': case 'e': case '0': case '^': case '$':
-                if (ed.item.Se()) ed.motion(key, count, false);
+                if (ed.item.Se() || NoteEditor.foldedBlock(ed.item)) ed.motion(key, count, false);
+                break;
+            case 'Enter':
+                if (!NoteEditor.foldedBlock(ed.item) || search.focusSearchResult) return false;
+                if (!event.repeat) ed.fold('unfold');
                 break;
             case '/': case 'i':
                 if (search.focusQueryInput) search.focusQueryInput();
@@ -1377,7 +1390,7 @@ class EditingSession {
                 if (this.edit(ed, 'd')) this.lastEdit = keys;
                 break;
             case 'gg': case 'G': ed.buffer(motion === 'G', times && count); break;
-            case 'za': ed.action('nav.toggleFold'); break;
+            case 'za': ed.fold('toggle'); break;
             case 'zM': ed.action('nav.foldContainer'); break;
             case 'zR': ed.action('nav.unfoldContainer'); break;
             case 'j': case 'k':
@@ -2662,8 +2675,13 @@ class NoteEditor {
         }
     }
 
+    static foldedBlock(item) {
+        return item?.is_folded && item.K();
+    }
+
     static navigable(item) {
-        return item?.O?.() && item.Se() && (!NoteEditor.editable(item.listview) || NoteEditor.writableLine(item));
+        return item?.O?.() && (NoteEditor.foldedBlock(item) ||
+            (item.Se() && (!NoteEditor.editable(item.listview) || NoteEditor.writableLine(item))));
     }
 
     static writableLine(item) {
@@ -2730,7 +2748,11 @@ class NoteEditor {
     fold(operation, scope = 'item') {
         if (!this.collapsed) return;
         // Direct folds bypass the native action dispatcher's redraw request.
-        this.view.action_handler.ci(this.item, operation, scope);
+        const parent = this.item.parent_block;
+        const target = scope === 'item' && parent?.state.type === 'block' && !this.item._e() ? parent : this.item;
+        const closed = NoteEditor.foldedBlock(target);
+        this.view.action_handler.ci(target, operation, scope);
+        if (closed && !target.is_folded) this.goItem(target.firstChild());
         this.view.te();
     }
 
@@ -2804,9 +2826,10 @@ class NoteEditor {
             if (command === 'fold all') this.action('nav.foldContainer');
             else if (command === 'unfold all') this.action('nav.unfoldContainer');
             else this.action('nav.toggleFoldContainer');
-            this.focusResult(group.is_folded ? group : this.item);
+            if (group) this.focusResult(group.is_folded ? group : this.item);
             return;
         }
+        if (!group) return this.fold(command.split(' ')[0]);
         if (command === 'fold group' && group.is_folded) return;
         if (command === 'unfold group' && !group.is_folded) return;
 
@@ -3061,8 +3084,10 @@ class NoteEditor {
         if (!select) {
             // Crossing a row must work in both directions, including from plain text.
             if (motion === 'w' || motion === 'b' || motion === 'e') return this.moveWord(motion, count);
+            if (motion === '$' && NoteEditor.foldedBlock(this.item)) return this.select(this.item.P(-1));
             if ((motion === 'h' || motion === 'l') &&
-                (NoteEditor.onLink(this.view.selection.Y()) || (motion === 'l' && this.col === this.length))) {
+                (NoteEditor.foldedBlock(this.item) || NoteEditor.onLink(this.view.selection.Y()) ||
+                    (motion === 'l' && this.col === this.length))) {
                 return NoteEditor.navigate(this.view, this.event, motion, count);
             }
         }
@@ -3080,7 +3105,10 @@ class NoteEditor {
         const backward = motion === 'b';
         // The right edge shares a column with the next glyph. Resume from
         // the object itself so repeated e and counted e visit the same ends.
-        if (motion === 'e') {
+        if (NoteEditor.foldedBlock(item)) {
+            const atEnd = this.view.selection.Y().lr === 'E';
+            if ((backward && atEnd) || (motion === 'e' && !atEnd)) count--;
+        } else if (motion === 'e') {
             if (col > 0 && this.view.selection.Y().grapheme_offset && NoteEditor.embedded(item, col - 1)) col--;
             else if (NoteEditor.embedded(item, col)) count--;
         }
@@ -3106,7 +3134,7 @@ class NoteEditor {
             }
         }
         if (motion === 'e' && NoteEditor.embedded(item, col)) this.select(item.P(col + 1, 'R'));
-        else this.goItem(item, col);
+        else this.goItem(item, motion === 'e' && NoteEditor.foldedBlock(item) ? -1 : col);
     }
 
     visual({ mode, anchor, head }) {

@@ -37,6 +37,7 @@ Click in a note and look for `NORMAL` in the status bar. Press `i` to type, `Esc
 | `Ctrl+n/p`, `Ctrl+a/e`, `Alt+f/b` | Move by line, to line ends, or by word in Insert or Emacs mode |
 | `Space n p` | Turn selected text on one line into a page |
 | `Tab` or `za`, `zc`, `zo`, `zM`, `zR` | Toggle, close, open, close all, or open all folds |
+| `h` / `l` on a folded note block | Move between the preview’s edges. `Enter` or `zo` opens the block at its first line. |
 | `Space w h`, `Space w l` | Move left or right between panels. Left at the edge enters the sidebar. |
 | `j`, `k`, `Enter`, `Esc` in the sidebar | Browse without opening, open the highlighted entry, or return to the editor |
 | `h` / `l`, `j` / `k` on page properties | Move between pills or rows. `k` above the top row reaches the title. `j` below the last row returns to the note. |
