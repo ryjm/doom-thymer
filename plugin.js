@@ -200,7 +200,7 @@ class EditingSession {
             if (!results || results === previous || view.universe.workspaceGuid !== this.workspaceGuid) return;
             previous = results;
             if (view.getItems().some(NoteEditor.isResultGroup)) {
-                view.action_handler.Es('', 'nav.foldContainer', new Event('search-results'));
+                view.action_handler[api.run]('', 'nav.foldContainer', new Event('search-results'));
             }
         };
         const observer = new MutationObserver(foldResults);
@@ -570,15 +570,12 @@ class EditingSession {
             panel.getNavigation().workspaceGuid !== this.workspaceGuid) return false;
         const body = panel.getBody().getPanelBodyComponent();
         if (!body) return false;
-        // A folded preview can retain panel focus after Thymer detaches its
-        // textarea. Reconnect only that editor, never a field or a popup.
-        if (component === body && target === document.body && panel.getType() === 'edit_panel' &&
+        // Closing a split can leave the editor selected but its textarea detached.
+        if (component === body && body.listview && target === document.body &&
             this.commandMode && !globalThis.g_virtual_input?.view) {
-            const view = body.getLastActiveListView() ?? body.listview;
-            if (NoteEditor.foldedBlock(view?.selection.Y()?.list_item) && !view.Ze()?.dropdown) {
-                view.de();
-                return view.co() && this.dispatch({ view, readOnly: !NoteEditor.editable(view) }, key, event);
-            }
+            const view = body.getLastActiveListView?.() ?? body.listview;
+            const focus = NoteEditor.focusedView(this, event, view);
+            return focus && this.dispatch(focus, key, event);
         }
         const title = component === panel.getBars()?.getHeading()?.getTitle() &&
             component.isFocusingTitle && !component.isEditingTitle;
@@ -632,8 +629,8 @@ class EditingSession {
                 if (cancel) return false;
                 sendNavigationKey(target, end ? 'End' : 'Home');
             } else if (body.listview) {
-                if (end || (cancel && backlinks)) body.listview.Ps();
-                else body.listview.vn();
+                if (end || (cancel && backlinks)) body.listview[api.focusLast]();
+                else body.listview[api.focusFirst]();
             } else if (toolbar) {
                 // focusResults blurs the filter but leaves a toolbar button active.
                 if (buttons) target.blur();
@@ -710,10 +707,12 @@ class EditingSession {
 
     releaseLead(lead) {
         const { ed, key } = lead;
-        if (!ed.focused() || this.state.mode !== lead.mode || this.keys || ed.view.Ze()?.dropdown ||
+        if (!ed.focused() || this.state.mode !== lead.mode || this.keys || ed.view[api.menu]()?.dropdown ||
             ed.view.selection.Y()?.list_item !== ed.item || ed.view.selection.Y().W() !== ed.col) return;
         if (key === 'j' || key === 'k') return NoteEditor.navigate(ed.view, ed.event, key);
-        if (NoteEditor.editable(ed.view) && ed.view.selection.nr() && ed.item.ki() === ed.length) this.normal(ed, key);
+        if (NoteEditor.editable(ed.view) && ed.view.selection[api.canEdit]() && ed.item[api.length]() === ed.length) {
+            this.normal(ed, key);
+        }
     }
 
     dispatch({ view, readOnly }, key, event) {
@@ -762,8 +761,8 @@ class EditingSession {
         // A first motion normally runs immediately. At a section boundary it
         // can hand focus to the title or backlinks before the chord completes.
         const leavesEditor = mode === 'NORMAL' && !view.editorPanel.focusSearchResult &&
-            ((key === 'k' && view.editorPanel.propseditor && ed.item === view.Ke()) ||
-             (key === 'j' && view.editorPanel.backrefsFooter?.ee() && ed.item === view.jn()));
+            ((key === 'k' && view.editorPanel.propseditor && ed.item === view[api.first]()) ||
+             (key === 'j' && view.editorPanel.backrefsFooter?.ee() && ed.item === view[api.last]()));
         if (leavesEditor || (mode === 'NORMAL' && key === 'D') || (first.head && key === 'd')) {
             this.lead = first;
             first.timer = setTimeout(() => {
@@ -913,7 +912,7 @@ class EditingSession {
             case 'C-y': case 'C-e':
                 ed.scrollLine(key === 'C-y' ? 'evil-scroll-line-up' : 'evil-scroll-line-down'); break;
             case 'h': case 'l': case 'w': case 'b': case 'e': case '0': case '^': case '$':
-                if (ed.item.Se() || NoteEditor.foldedBlock(ed.item)) ed.motion(key, count, false);
+                if (ed.item[api.hasText]() || NoteEditor.foldedBlock(ed.item)) ed.motion(key, count, false);
                 break;
             case 'Enter':
                 if (!NoteEditor.foldedBlock(ed.item) || search.focusSearchResult) return false;
@@ -969,7 +968,7 @@ class EditingSession {
         if (!ed) {
             // References and non-text rows can be browsed but not edited as text.
             const caret = view.selection.Y();
-            if (mode === 'NORMAL' && (NoteEditor.onLink(caret) || (caret && !caret.list_item.Se() && key !== 'i'))) {
+            if (mode === 'NORMAL' && (NoteEditor.onLink(caret) || (caret && !caret.list_item[api.hasText]() && key !== 'i'))) {
                 return this.browse(view, key, e);
             }
             if (this.commandMode && this.windowKey(key)) return true;
@@ -1124,7 +1123,7 @@ class EditingSession {
             case 'evil-backward-section-begin': case 'evil-forward-section-begin': {
                 const step = name === 'evil-backward-section-begin' ? -1 : 1;
                 let { item, row = 0 } = this.state.head;
-                while ((item = step < 0 ? item.ae : item.Ie)) {
+                while ((item = item[step < 0 ? api.previous : api.next])) {
                     row += step;
                     if (item.state.type !== 'heading' || !NoteEditor.writable(item)) continue;
                     this.state.head = { item, row, col: 0 };
@@ -1194,8 +1193,8 @@ class EditingSession {
             case 'org-down-element': return ed.goItem(ed.item.firstChild());
             case 'org-forward-heading-same-level': return ed.outline('f');
             case 'org-backward-heading-same-level': return ed.outline('b');
-            case 'org-forward-element': return ed.goItem(ed.item.Ie);
-            case 'org-backward-element': return ed.goItem(ed.item.ae);
+            case 'org-forward-element': return ed.goItem(ed.item[api.next]);
+            case 'org-backward-element': return ed.goItem(ed.item[api.previous]);
             case 'org-narrow-to-subtree': return desktopAction('panel.zoom_in', ed.event);
             case 'bh/widen': return desktopAction('panel.zoom_out', ed.event);
             case 'org-ctrl-c-ctrl-c':
@@ -1407,7 +1406,7 @@ class EditingSession {
 // differ by platform and can be changed in the user's keyboard settings.
 function desktopAction(name, event) {
     for (let component = globalThis.g_focusedComponent; component; component = component.parent) {
-        if (component.onAction(name, event) || component.mr?.()) return;
+        if (component.onAction(name, event) || component[api.stopsActions]?.()) return;
     }
 }
 
@@ -1450,7 +1449,7 @@ const chordStarts = new Set(Object.keys(chordBindings).join(''));
 
 function jumpTargets(view, kind, query = '') {
     const targets = [];
-    if (globalThis.g_virtual_input?.view !== view || !view?.co() || (kind === 'char' && !query)) return targets;
+    if (!editorFocused(view) || (kind === 'char' && !query)) return targets;
     const scroll = view.$scroll_container;
     const items = view.selection.Y()?.list_item?.parent_container?.getItems();
     if (!scroll?.isConnected || !items?.length) return targets;
@@ -1463,7 +1462,7 @@ function jumpTargets(view, kind, query = '') {
         // Consume whole editor graphemes, even when the query spans several formatted runs.
         let end = col;
         for (let offset = 0; offset < text.length;) {
-            const grapheme = item.In(end++);
+            const grapheme = item[api.grapheme](end++);
             if (!grapheme) return;
             const part = ignoreCase ? grapheme.toLowerCase().normalize() : grapheme.normalize();
             if (!text.startsWith(part, offset)) return;
@@ -1475,7 +1474,7 @@ function jumpTargets(view, kind, query = '') {
             const node = position.linespan?.$node;
             if (!node || !item.$line.contains(node) || !node.checkVisibility(visibility)) return;
             let box = position.getBoundingClientRect();
-            if (kind === 'line' && !box.width && !item.ki()) {
+            if (kind === 'line' && !box.width && !item[api.length]()) {
                 const row = item.$line.getBoundingClientRect();
                 box = new DOMRect(row.left, row.top, 1, row.height);
             }
@@ -1491,7 +1490,7 @@ function jumpTargets(view, kind, query = '') {
             if (kind === 'line' || item.state.type === 'heading') add(item, 0);
             return;
         }
-        const length = item.ki();
+        const length = item[api.length]();
         if (kind === 'char') {
             for (let col = 0; col < length; col++) add(item, col);
             return;
@@ -1667,8 +1666,10 @@ class EditorJump extends Jump {
         const ed = this.editor;
         if (!ed.focused()) return;
         const { item, col } = target;
-        if (!NoteEditor.navigable(item) || !item.$line?.isConnected || col > item.ki()) return;
-        const point = Math.max(0, Math.min(item.ki(), col + this.offset));
+        if (!NoteEditor.navigable(item) || !item.$line?.isConnected) return;
+        const length = item[api.length]();
+        if (col > length) return;
+        const point = Math.max(0, Math.min(length, col + this.offset));
         const state = this.plugin.state;
         if (state.mode === 'VISUAL' || state.mode === 'LINE') {
             const items = item.parent_container.getItems();
@@ -1853,7 +1854,7 @@ class PrefixDisplay {
         // Backlink controls own DOM focus instead of a virtual editor caret.
         const target = document.activeElement;
         const show = () => {
-            if (target !== document.activeElement || (view && (globalThis.g_virtual_input?.view !== view || !view.co()))) return;
+            if (target !== document.activeElement || (view && !editorFocused(view))) return;
             this.#show(keys, map, view ? !view.selection.isCollapsed() : false);
         };
         if (this.root) return show();
@@ -2245,8 +2246,8 @@ function foldBacklinks(footer, target, command) {
     const groups = view.getItems().filter(row => row.$node?.matches('.backref-source-heading') && NoteEditor.isResultGroup(row));
     const fold = command === 'fold all' || (command === 'toggle all' && groups.some(row => !row.is_folded));
     if (fold && group && item !== group) footer._focusReferenceElement(group.$node);
-    for (const row of groups) view.action_handler.ci(row, fold ? 'fold' : 'unfold', 'item');
-    view.He();
+    for (const row of groups) view.action_handler[api.fold](row, fold ? 'fold' : 'unfold', 'item');
+    view[api.paint]();
     footer._decorateReferenceCards();
 }
 
@@ -2605,18 +2606,43 @@ const emacsMotions = {
     ArrowLeft: 'Left', ArrowRight: 'Right', ArrowUp: 'Up', ArrowDown: 'Down', Home: 'Home', End: 'End',
 };
 
+// The desktop and web clients can update independently. Select a whole set
+// of minified keys: a name can survive a rebuild with a different meaning.
+const api = typeof globalThis.g_virtual_input?.lt === 'function' && typeof globalThis.g_virtual_input.dh === 'function' ? {
+    run: 'Es', fold: 'ci', menu: 'Ze', focus: 'de', blur: '$t', paint: 'He', paste: 'lo',
+    first: 'Ke', last: 'jn', focusFirst: 'vn', focusLast: 'Ps', stopsActions: 'mr',
+    writable: 'xt', canEdit: 'nr', range: 'we', invalid: 'Rm', singleLine: 'Io',
+    selectedText: 'So', fragment: 'Bd', items: 'ct', remove: 'At',
+    visible: 'O', block: 'K', hasText: 'Se', editable: 'he', foldable: '_e',
+    previous: 'ae', next: 'Ie', parent: 'me', depth: 're', length: 'ki', grapheme: 'In',
+    itemMenu: 'Bt', setType: 'Dt', link: 'wd', missing: 'Jt', value: 'mi', source: 'U',
+} : {
+    run: 'Os', fold: 'mi', menu: 'et', focus: 'ue', blur: 'Pt', paint: 'We', paste: '_o',
+    first: 'tt', last: 'Zn', focusFirst: 'En', focusLast: 'Bs', stopsActions: 'Dr',
+    writable: 'Oe', canEdit: 'fr', range: 'ye', invalid: 'Ve', singleLine: 'Dn',
+    selectedText: 'Ro', fragment: 'Ly', items: 'St', remove: 'gt',
+    visible: 'L', block: 'X', hasText: 'xe', editable: 'de', foldable: 'Ce',
+    previous: 'ce', next: 'Ae', parent: 'be', depth: 'ae', length: 'Ii', grapheme: 'On',
+    itemMenu: 'Gt', setType: 'Ci', link: 'iu', missing: 'Qt', value: 'ki', source: 'R',
+};
+
+function editorFocused(view) {
+    const input = globalThis.g_virtual_input;
+    return !!view && input?.view === view && document.activeElement === input.$wrapper && view.hasFocus();
+}
+
 // Thymer positions are grapheme offsets, not JavaScript string indices.
 class NoteEditor {
     static editable(view) {
-        return view.container?.xt?.() && !view.options?.disableTextEditing && typeof view.lo === 'function';
+        return view.container?.[api.writable]() && !view.options?.disableTextEditing && typeof view[api.paste] === 'function';
     }
 
-    static focusedView(plugin, event) {
+    static focusedView(plugin, event, detached) {
         const input = globalThis.g_virtual_input;
-        const view = input?.view;
-        if (!view || input.is_composing || input.edit_context || input.$textarea !== event.composedPath()[0] ||
-            document.activeElement !== input.$wrapper || !view.co?.() || view.Ze?.()?.dropdown ||
-            view.editorPanel?.searchResultDropdown || typeof view.action_handler?.Es !== 'function' ||
+        const view = detached ?? input?.view;
+        if (!view || !input || input.is_composing || input.edit_context) return null;
+        if (!detached && (!editorFocused(view) || input.$textarea !== event.composedPath()[0])) return null;
+        if (view[api.menu]()?.dropdown || view.editorPanel?.searchResultDropdown ||
             document.body.classList.contains('is-cmdpal-open') ||
             document.querySelector('.modal-dialog:not(.hidden), .cmdpal--inline.active:not(.hidden)')) return null;
         const panel = plugin.ui.getActivePanel();
@@ -2625,12 +2651,17 @@ class NoteEditor {
             panel.getElement() !== view.editorPanel.node) return null;
         // Help pages use a synthetic universe without a workspace.
         if (type !== 'static_text_panel' && view.universe?.workspaceGuid !== plugin.workspaceGuid) return null;
+        if (detached) {
+            if (!view.selection.Y()) return null;
+            view[api.focus]();
+            if (!editorFocused(view)) return null;
+        }
         return { view, readOnly: type !== 'edit_panel' || !this.editable(view) };
     }
 
     static atCaret(view, event, allowReference = false) {
         const caret = view.selection.Y?.();
-        if (!caret || !view.selection.nr() || !this.writableLine(caret.list_item)) return null;
+        if (!caret || !view.selection[api.canEdit]() || !this.writableLine(caret.list_item)) return null;
         if (caret.list_item.isRef() ? !allowReference : !caret.linespan) return null;
         return new NoteEditor(view, caret, event);
     }
@@ -2638,17 +2669,17 @@ class NoteEditor {
     static onLink(caret) {
         if (!caret) return false;
         if (caret.list_item.isRef() || caret.list_item.state.type === 'linkbtn') return true;
-        const type = caret.wd()?.fe();
+        const type = caret[api.link]()?.type;
         return type === 'ref' || type === 'link' || type === 'linkobj';
     }
 
     static followLink(view, repeat) {
         const caret = view.selection.Y();
         if (!caret) return false;
-        // At a shared edge, prefer the span selected by the motion. A nearby
-        // reference returned by wd() can belong to the preceding character.
-        const span = caret.linespan ?? caret.wd();
-        const type = span?.fe();
+        // A nearby reference can belong to the preceding character. Prefer
+        // the span selected by the motion at a shared edge.
+        const span = caret.linespan ?? caret[api.link]();
+        const type = span?.type;
         if (type === 'link' || type === 'linkobj') {
             const anchor = span.$node;
             if (!repeat && anchor instanceof HTMLAnchorElement && anchor.hasAttribute('href') &&
@@ -2659,8 +2690,8 @@ class NoteEditor {
         }
         const item = caret.list_item;
         if (type !== 'ref' && !item.isRef()) return false;
-        if (repeat || (type === 'ref' ? span.Jt() : item.Jt())) return true;
-        const target = type === 'ref' ? span.mi() : item.U().guid;
+        if (repeat || (type === 'ref' ? span : item)[api.missing]()) return true;
+        const target = type === 'ref' ? span[api.value]() : item[api.source]().guid;
         const guid = typeof target === 'string' ? target : target.guid;
         view.editorPanel._().openItemWithHighlight(guid, false, target.viewId);
         return true;
@@ -2670,23 +2701,23 @@ class NoteEditor {
 
     static navigate(view, event, motion, count = 1) {
         const action = this.directions[motion];
-        for (let i = 0; i < count && globalThis.g_virtual_input?.view === view && view.co(); i++) {
-            view.action_handler.Es('', action, event);
+        for (let i = 0; i < count && editorFocused(view); i++) {
+            view.action_handler[api.run]('', action, event);
         }
     }
 
     static foldedBlock(item) {
-        return item?.is_folded && item.K();
+        return item?.is_folded && item[api.block]();
     }
 
     static navigable(item) {
-        return item?.O?.() && (NoteEditor.foldedBlock(item) ||
-            (item.Se() && (!NoteEditor.editable(item.listview) || NoteEditor.writableLine(item))));
+        return item?.[api.visible]() && (NoteEditor.foldedBlock(item) ||
+            (item[api.hasText]() && (!NoteEditor.editable(item.listview) || NoteEditor.writableLine(item))));
     }
 
     static writableLine(item) {
-        return item?.O?.() && !item.ft() && !item.table_helper &&
-            (item.isRef() ? !!item.state.props.itemref : item.he());
+        return item?.[api.visible]() && !item.ft() && !item.table_helper &&
+            (item.isRef() ? !!item.state.props.itemref : item[api.editable]());
     }
 
     static writable(item) {
@@ -2698,13 +2729,13 @@ class NoteEditor {
         this.event = event;
         this.item = caret.list_item;
         this.col = caret.W();
-        this.length = this.item.ki();
+        this.length = this.item[api.length]();
     }
 
-    focused() { return globalThis.g_virtual_input?.view === this.view && this.view.co(); }
+    focused() { return editorFocused(this.view); }
     get collapsed() { return this.view.selection.isCollapsed(); }
     point(col = this.col) { return { item: this.item, col }; }
-    action(name) { this.view.action_handler.Es('', name, this.event); }
+    action(name) { this.view.action_handler[api.run]('', name, this.event); }
     panelGrid() {
         for (let node = this.view.editorPanel; node; node = node.parent) {
             if (node.node?.classList.contains('panels-grid')) return node;
@@ -2716,14 +2747,14 @@ class NoteEditor {
         // The global new-page shortcut creates a blank page if the selection
         // isn't usable. Open just its selection picker, never that fallback.
         const selection = this.view.selection;
-        const title = selection.we().So()?.trim();
+        const title = selection[api.range]()[api.selectedText]()?.trim();
         if (!title) return false;
-        this.item.Bt('new_in_collection', selection.Y(), { newItemTitle: title, forceOwnInput: true });
+        this.item[api.itemMenu]('new_in_collection', selection.Y(), { newItemTitle: title, forceOwnInput: true });
         return true;
     }
 
     menu(category) {
-        this.item.Bt('handle', null, { onAfterCreated: menu => menu.preselectCategory(category) });
+        this.item[api.itemMenu]('handle', null, { onAfterCreated: menu => menu.preselectCategory(category) });
     }
 
     backlinks() {
@@ -2741,17 +2772,17 @@ class NoteEditor {
 
     setType(item, type) {
         if (type === 'heading') item.setHeadingSize(1);
-        item.Dt(type);
-        this.goItem(item, Math.min(this.col, item.ki()));
+        item[api.setType](type);
+        this.goItem(item, Math.min(this.col, item[api.length]()));
     }
 
     fold(operation, scope = 'item') {
         if (!this.collapsed) return;
         // Direct folds bypass the native action dispatcher's redraw request.
         const parent = this.item.parent_block;
-        const target = scope === 'item' && parent?.state.type === 'block' && !this.item._e() ? parent : this.item;
+        const target = scope === 'item' && parent?.state.type === 'block' && !this.item[api.foldable]() ? parent : this.item;
         const closed = NoteEditor.foldedBlock(target);
-        this.view.action_handler.ci(target, operation, scope);
+        this.view.action_handler[api.fold](target, operation, scope);
         if (closed && !target.is_folded) this.goItem(target.firstChild());
         this.view.te();
     }
@@ -2768,16 +2799,16 @@ class NoteEditor {
             case 'l': this.fold('fold', 'children'); break;
             case 'e': case 'i': this.fold('unfold'); break;
             case 's': case 'k': this.fold('unfold'); this.fold('unfold', 'descendants'); break;
-            case 'u': this.goItem(this.item.me()); break;
+            case 'u': this.goItem(this.item[api.parent]()); break;
             case 'b': case 'f': case 'n': case 'p': {
                 const previous = key === 'p' || key === 'b';
                 const peer = key === 'b' || key === 'f';
-                const level = this.item.re();
+                const level = this.item[api.depth]();
                 let item = this.item;
-                while ((item = previous ? item.ae : item.Ie)) {
-                    if (!item.O()) continue;
-                    if (peer && item.re() < level) break;
-                    if (peer ? item.re() === level : item.state.type === 'heading' || item.firstChild()) {
+                while ((item = item[previous ? api.previous : api.next])) {
+                    if (!item[api.visible]()) continue;
+                    if (peer && item[api.depth]() < level) break;
+                    if (peer ? item[api.depth]() === level : item.state.type === 'heading' || item.firstChild()) {
                         this.goItem(item);
                         break;
                     }
@@ -2786,9 +2817,11 @@ class NoteEditor {
             }
             case 'o': {
                 const path = new Set();
-                for (let i = this.item; i && !path.has(i); i = i.me()) path.add(i);
+                for (let i = this.item; i && !path.has(i); i = i[api.parent]()) path.add(i);
                 for (const item of this.item.parent_container.getItems()) {
-                    if (item.O() && item.firstChild() && !path.has(item)) this.view.action_handler.ci(item, 'fold', 'item');
+                    if (item[api.visible]() && item.firstChild() && !path.has(item)) {
+                        this.view.action_handler[api.fold](item, 'fold', 'item');
+                    }
                 }
                 this.view.te();
                 break;
@@ -2796,7 +2829,7 @@ class NoteEditor {
             case ';': {
                 this.openBelow(false);
                 const item = this.view.selection.Y()?.list_item;
-                if (item !== this.item && NoteEditor.writable(item) && !item.ki()) this.setType(item, 'heading');
+                if (item !== this.item && NoteEditor.writable(item) && !item[api.length]()) this.setType(item, 'heading');
                 return false;
             }
             case 'z': return false;
@@ -2815,7 +2848,7 @@ class NoteEditor {
 
     static resultGroup(item) {
         // Flat results are references too, but have no virtual heading parent.
-        const group = item.state.type === 'heading' ? item : item.me();
+        const group = item.state.type === 'heading' ? item : item[api.parent]();
         return NoteEditor.isResultGroup(group) ? group : null;
     }
 
@@ -2852,7 +2885,7 @@ class NoteEditor {
             return;
         }
         // A wrapped match is one result. Keep Peek following the focused row.
-        const rows = this.view.getItems().filter(item => item.O() && panel.getSearchResultGuid(item));
+        const rows = this.view.getItems().filter(item => item[api.visible]() && panel.getSearchResultGuid(item));
         if (!rows.length) return;
         const index = line ? line - 1 : rows.indexOf(this.item) + delta;
         this.focusResult(rows[Math.max(0, Math.min(rows.length - 1, index))]);
@@ -2871,14 +2904,14 @@ class NoteEditor {
 
     copyAbove() {
         const previous = NoteEditor.adjacent(this.item, true);
-        if (previous && this.collapsed && this.col < previous.ki()) {
-            const text = previous.In(this.col);
-            if (text) this.view.lo(this.event, { text });
+        if (previous && this.collapsed && this.col < previous[api.length]()) {
+            const text = previous[api.grapheme](this.col);
+            if (text) this.view[api.paste](this.event, { text });
         }
     }
 
     symbol() {
-        const word = i => i >= 0 && i < this.length && /[\p{L}\p{N}_-]/u.test(this.item.In(i) ?? '');
+        const word = i => i >= 0 && i < this.length && /[\p{L}\p{N}_-]/u.test(this.item[api.grapheme](i) ?? '');
         let left = this.col, right = left;
         while (word(left - 1)) left--;
         while (word(right)) right++;
@@ -2889,12 +2922,12 @@ class NoteEditor {
 
     find(text, reverse) {
         const step = reverse ? -1 : 1;
-        for (let item = this.item; item; item = reverse ? item.ae : item.Ie) {
-            if (!NoteEditor.writable(item) || !item.Se()) continue;
-            const last = item.ki() - text.length;
+        for (let item = this.item; item; item = item[reverse ? api.previous : api.next]) {
+            if (!NoteEditor.writable(item) || !item[api.hasText]()) continue;
+            const last = item[api.length]() - text.length;
             const start = item === this.item ? this.col + step : reverse ? last : 0;
             for (let i = reverse ? Math.min(start, last) : start; i >= 0 && i <= last; i += step) {
-                if (item.In(i) === text[0] && item.In(i + 1) === text[1]) return this.goItem(item, i);
+                if (item[api.grapheme](i) === text[0] && item[api.grapheme](i + 1) === text[1]) return this.goItem(item, i);
             }
         }
     }
@@ -2902,7 +2935,7 @@ class NoteEditor {
     changePair([left, right], replacement) {
         let start = this.col, end = this.col;
         const matches = (i, text) => i >= 0 && i + text.length <= this.length &&
-            [...text].every((c, n) => this.item.In(i + n) === c);
+            [...text].every((c, n) => this.item[api.grapheme](i + n) === c);
         while (start >= 0 && !matches(start, left)) start--;
         if (start < 0) return;
         end = Math.max(end, start + left.length);
@@ -2914,9 +2947,9 @@ class NoteEditor {
 
     transform(op, pair, trimStart = 0, trimEnd = 0) {
         // Keep formatting, references and the editor's own undo transaction.
-        const range = this.view.selection.we();
-        if (range.Rm() || !range.Io() || !range.first_pos.linespan || !range.last_pos.linespan) return;
-        const data = range.Bd();
+        const range = this.view.selection[api.range]();
+        if (range[api.invalid]() || !range[api.singleLine]() || !range.first_pos.linespan || !range.last_pos.linespan) return;
+        const data = range[api.fragment]();
         const fragment = data.items[0];
         if (!fragment?.text_segments?.length) return;
         // A full-line fragment can share its segment array with the live item.
@@ -2942,7 +2975,7 @@ class NoteEditor {
                     s.toLowerCase().replace(/\p{L}[\p{L}\p{N}]*/gu, word => word[0].toUpperCase() + word.slice(1));
             }
         }
-        this.view.lo(this.event, { thymerJson: JSON.stringify(data) });
+        this.view[api.paste](this.event, { thymerJson: JSON.stringify(data) });
     }
 
     select(a, b = a) { this.view.setSelectionRange(a, b); }
@@ -2968,18 +3001,18 @@ class NoteEditor {
         if (!target) return;
         const end = target.P(bottom ? -1 : 0);
         if (extend) {
-            const range = this.view.selection.we();
+            const range = this.view.selection[api.range]();
             this.select(range.inverted ? range.last_pos : range.first_pos, end);
         } else this.select(end);
     }
 
     eraseChordKey(col, key, escape) {
-        if (this.item.In(col) !== key) return false;
+        if (this.item[api.grapheme](col) !== key) return false;
         // Remove the first typed key within its undo group, not as another edit.
-        const Range = this.view.selection.we().constructor;
+        const Range = this.view.selection[api.range]().constructor;
         const range = new Range(this.item.P(col), this.item.P(col + 1, 'R'));
-        if (range.Rm() || range.first_pos.W() !== col || range.last_pos.W() !== col + 1) return false;
-        range.At();
+        if (range[api.invalid]() || range.first_pos.W() !== col || range.last_pos.W() !== col + 1) return false;
+        range[api.remove]();
         this.goto(escape ? col - 1 : col);
         this.view.undoHandler.newUndoChunk();
         return true;
@@ -2988,14 +3021,14 @@ class NoteEditor {
     toEnd() { this.span(0, this.length - this.col); }
     indent() {
         let i = 0;
-        while (i < this.length && /\s/u.test(this.item.In(i))) i++;
+        while (i < this.length && /\s/u.test(this.item[api.grapheme](i))) i++;
         return i;
     }
 
     static adjacent(item, backward, linewise = false) {
-        const next = backward ? item.ae : item.Ie;
+        const next = item[backward ? api.previous : api.next];
         const allowed = linewise ? this.writableLine(next) : this.writable(next);
-        return allowed && next.parent_block === item.parent_block && next.re() === item.re() ? next : null;
+        return allowed && next.parent_block === item.parent_block && next[api.depth]() === item[api.depth]() ? next : null;
     }
 
     lines(count, backward = false, keepLine = false) {
@@ -3011,11 +3044,11 @@ class NoteEditor {
     }
 
     static embedded(item, col) {
-        return col < item.ki() && item.In(col) == null;
+        return col < item[api.length]() && item[api.grapheme](col) == null;
     }
 
     static kind(item, col) {
-        const ch = item.In(col);
+        const ch = item[api.grapheme](col);
         // Each embedded object is one word, even without a space between links.
         return ch == null ? col : /\s/u.test(ch) ? 'space' : /[\p{L}\p{N}_]/u.test(ch) ? 'word' : 'punct';
     }
@@ -3043,7 +3076,7 @@ class NoteEditor {
 
     target(motion, count, point = this.point(), includeCurrent = false) {
         let { item, col, row = 0 } = point;
-        const length = item.ki();
+        const length = item[api.length]();
         const kind = i => NoteEditor.kind(item, i);
         if (motion === '0') col = 0;
         else if (motion === '$') col = length;
@@ -3058,7 +3091,7 @@ class NoteEditor {
                 if (!next) break;
                 item = next;
                 row += motion === 'k' ? -1 : 1;
-                col = Math.min(item.ki(), col);
+                col = Math.min(item[api.length](), col);
             } else if (motion === 'b') {
                 while (col && kind(col - 1) === 'space') col--;
                 const group = col && kind(col - 1);
@@ -3072,7 +3105,7 @@ class NoteEditor {
                 if (motion === 'e' && col) col--;
             } else if (/^[fFtT].$/u.test(motion)) {
                 const step = /[FT]/.test(motion[0]) ? -1 : 1;
-                do { col += step; } while (col >= 0 && col < length && item.In(col) !== motion.slice(1));
+                do { col += step; } while (col >= 0 && col < length && item[api.grapheme](col) !== motion.slice(1));
                 if (col < 0 || col >= length) return null;
                 if (i === count - 1 && /[tT]/.test(motion[0])) col -= step;
             } else return null;
@@ -3114,23 +3147,24 @@ class NoteEditor {
         }
         for (let i = 0; i < count; i++) {
             const end = this.target(motion, 1, { item, col });
-            if (backward ? end.col < col : end.col > col && end.col < item.ki()) {
+            if (backward ? end.col < col : end.col > col && end.col < item[api.length]()) {
                 col = end.col;
                 continue;
             }
             // Only cursor motion can cross rows here, never an operator.
-            let next = backward ? item.ae : item.Ie;
-            while (next && !NoteEditor.navigable(next)) next = backward ? next.ae : next.Ie;
+            const direction = backward ? api.previous : api.next;
+            let next = item[direction];
+            while (next && !NoteEditor.navigable(next)) next = next[direction];
             if (!next) {
-                col = backward ? 0 : Math.max(0, item.ki() - 1);
+                col = backward ? 0 : Math.max(0, item[api.length]() - 1);
                 break;
             }
             item = next;
-            if (backward) col = this.target('b', 1, { item, col: item.ki() }).col;
+            if (backward) col = this.target('b', 1, { item, col: item[api.length]() }).col;
             else if (motion === 'e') col = this.target('e', 1, { item, col: -1 }).col;
             else {
                 col = 0;
-                while (col < item.ki() && NoteEditor.kind(item, col) === 'space') col++;
+                while (col < item[api.length]() && NoteEditor.kind(item, col) === 'space') col++;
             }
         }
         if (motion === 'e' && NoteEditor.embedded(item, col)) this.select(item.P(col + 1, 'R'));
@@ -3143,13 +3177,14 @@ class NoteEditor {
         if (mode === 'LINE') {
             this.select(reverse ? a.st().last_pos : a.st().first_pos, reverse ? b.st().first_pos : b.st().last_pos);
         } else {
-            this.select(a.P(Math.min(a.ki(), anchor.col + Number(reverse))), b.P(Math.min(b.ki(), head.col + Number(!reverse))));
+            this.select(a.P(Math.min(a[api.length](), anchor.col + Number(reverse))),
+                b.P(Math.min(b[api.length](), head.col + Number(!reverse))));
         }
         // The forward endpoint is exclusive. Its glyph can have a different
         // width or even be on the following wrapped row.
         const caret = this.view.selection._caret?.$caret;
         if (!caret) return;
-        const last = b.ki() - 1;
+        const last = b[api.length]() - 1;
         const active = !reverse && last >= 0 && b.P(mode === 'LINE' ? last : Math.min(head.col, last));
         const end = this.view.selection.Y();
         if (!active?.linespan?.$node?.isConnected || !end?.linespan?.$node?.isConnected) {
@@ -3168,23 +3203,23 @@ class NoteEditor {
     apply(op) {
         // Thymer treats a collapsed cut as an entire item, including folded children.
         const selection = this.view.selection;
-        if (this.collapsed || !this.focused() || !selection.nr()) return null;
-        const range = selection.we();
-        if (!range || range.Rm()) return null;
+        if (this.collapsed || !this.focused() || !selection[api.canEdit]()) return null;
+        const range = selection[api.range]();
+        if (!range || range[api.invalid]()) return null;
         const a = range.first_pos, b = range.last_pos;
         const line = a.lr === 'B' && b.lr === 'E';
         const structural = line || a.list_item !== b.list_item;
         if (!line && (!a.linespan || !b.linespan)) return this.collapse();
-        for (const item of range.ct()) {
+        for (const item of range[api.items]()) {
             const allowed = line ? NoteEditor.writableLine(item) : NoteEditor.writable(item);
             if (!allowed || item.parent_block !== a.list_item.parent_block ||
-                (structural && (item.is_folded || item.firstChild() || item.re() !== a.list_item.re()))) {
+                (structural && (item.is_folded || item.firstChild() || item[api.depth]() !== a.list_item[api.depth]()))) {
                 // Do not leave a rejected selection for the next typed character to replace.
                 this.collapse();
                 return null;
             }
         }
-        const clip = { line, thymerJson: JSON.stringify(range.Bd()) };
+        const clip = { line, thymerJson: JSON.stringify(range[api.fragment]()) };
         if (op === 'y') this.select(a.list_item.P(a.W()));
         else {
             const next = line && NoteEditor.adjacent(b.list_item, false);
@@ -3200,13 +3235,13 @@ class NoteEditor {
             if (clip.line) this.goto(position === 'p' ? this.length : 0);
             else if (position === 'p') this.goto(this.col + 1);
         }
-        this.view.lo(this.event, clip);
+        this.view[api.paste](this.event, clip);
     }
 
     replace(char) {
         if (!this.collapsed || this.col === this.length) return;
         this.span(0, 1);
-        if (!this.collapsed && this.view.selection.nr()) this.view.lo(this.event, { text: char });
+        if (!this.collapsed && this.view.selection[api.canEdit]()) this.view[api.paste](this.event, { text: char });
     }
 
     openBelow(stay) {

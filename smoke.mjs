@@ -46,9 +46,9 @@ async function exercise(app, { record, destination, report, first, second, third
         await frame();
         const view = panel._getPanel().getBody().getPanelBodyComponent().listview;
         const item = view.getItems().find(i => i.state.guid === first);
-        check(item && view.container.xt(), 'Scratch note is not writable');
+        check(item && view.container[api.writable](), 'Scratch note is not writable');
         const position = item.P(0);
-        view.de();
+        view[api.focus]();
         view.setSelectionRange(position, position);
         await frame();
         const caret = () => view.selection.Y();
@@ -57,7 +57,8 @@ async function exercise(app, { record, destination, report, first, second, third
         function focusedPage(page) {
             const current = active();
             return current?.getId() === panel.getId() && current.getActiveRecord()?.guid === page &&
-                input.view?.co() && input.view === current._getPanel().getBody().getPanelBodyComponent().listview;
+                input.view?.hasFocus() && document.activeElement === input.$wrapper &&
+                input.view === current._getPanel().getBody().getPanelBodyComponent().listview;
         }
         function press(key, options, page = record) {
             check(focusedPage(page), 'Lost scratch focus');
@@ -76,12 +77,17 @@ async function exercise(app, { record, destination, report, first, second, third
         }
         const session = app.editing;
         check(session?.state.mode === 'NORMAL', 'Not in Normal mode');
-        press('j');
+        check(press('j').defaultPrevented, 'Normal mode let j through to the editor');
         check(on(second), 'j did not move down');
         press('Escape');
-        press('k');
+        check(press('k').defaultPrevented, 'Normal mode let k through to the editor');
         check(on(first), 'k did not move up');
         press('Escape');
+        view[api.blur]();
+        pressPanelJ();
+        check(focusedPage(record) && on(second), 'First j after blur missed the next text line');
+        press('k', { repeat: true });
+        check(on(first), 'k did not return after the editor regained focus');
         press('Enter');
         check(on(second), 'Enter on plain text did not move down');
         press('k');
@@ -95,18 +101,18 @@ async function exercise(app, { record, destination, report, first, second, third
             const targets = props._isTableVisible() ? props.propRows.length : props._getPillNavigationTargets().length;
             check(targets ? props.hasFocus() : title.isFocusingTitle, 'k did not reach properties or title');
             // Allow for the title and the add-property row in addition to the visible fields.
-            for (let n = 0; !view.co() && n < targets + 2; n++) {
+            for (let n = 0; !view.hasFocus() && n < targets + 2; n++) {
                 check(props.hasFocus() && !props.focusState.isEditing || title.isFocusingTitle && !title.isEditingTitle,
                     'Lost scratch header focus');
                 pressPanelJ();
             }
-            check(view.co() && on(first), 'j did not return from the page header to the first line');
+            check(focusedPage(record) && on(first), 'j did not return from the page header to the first line');
         }
         press('i');
         check(session.state.mode === 'INSERT', 'i did not enter Insert mode');
         const symbol = press('∂', { altKey: true, code: 'KeyD', modifierAltGraph: true });
         check(symbol.getModifierState('AltGraph'), 'This client cannot simulate AltGraph');
-        check(item.ki() === 11 && caret().W() === 0, 'AltGraph+D edited the note');
+        check(item[api.length]() === 11 && caret().W() === 0, 'AltGraph+D edited the note');
         press('f', { ctrlKey: true, code: 'KeyF' });
         check(caret().W() === 1, 'Ctrl+F did not move one character');
         press(session.mac ? 'ƒ' : 'f', { altKey: true, code: 'KeyF' });
@@ -126,9 +132,9 @@ async function exercise(app, { record, destination, report, first, second, third
         press('Escape');
         press('0');
         press('x');
-        check(item.In(0) === 'l', 'x did not delete the first character');
+        check(item[api.grapheme](0) === 'l', 'x did not delete the first character');
         press('u');
-        check(item.In(0) === 'A' && item.ki() === 11, 'Undo did not restore the first line');
+        check(item[api.grapheme](0) === 'A' && item[api.length]() === 11, 'Undo did not restore the first line');
         press('j');
         press('l');
         const deadline = performance.now() + 3000;
@@ -146,9 +152,9 @@ async function exercise(app, { record, destination, report, first, second, third
         press('b');
         check(on(links) && caret().W() === 0, 'b skipped the page reference');
         press('e');
-        check(on(links) && caret().W() === 1 && caret().linespan.fe() === 'ref', 'e missed the end of the reference');
+        check(on(links) && caret().W() === 1 && caret().linespan.type === 'ref', 'e missed the end of the reference');
         press('e');
-        check(on(links) && caret().W() === 2 && caret().linespan.fe() === 'linkobj', 'e missed the end of the named link');
+        check(on(links) && caret().W() === 2 && caret().linespan.type === 'linkobj', 'e missed the end of the named link');
         press('w');
         check(on(url) && caret().W() === 0, 'w missed the URL');
         press('l');
@@ -185,7 +191,7 @@ async function exercise(app, { record, destination, report, first, second, third
         press('Tab');
         check(on(block) && note.is_folded, 'Tab did not close the note');
         // With the editor still selected, detach the text input as Thymer does on blur.
-        view.$t();
+        view[api.blur]();
         pressPanelJ();
         check(focusedPage(record) && on(heading) && note.is_folded, 'First j after blur did not move past the closed note');
         press('k', { repeat: true });
@@ -197,7 +203,7 @@ async function exercise(app, { record, destination, report, first, second, third
         const line = view.getItems().find(i => i.state.guid === heading);
         view.setSelectionRange(line.P(0), line.P(0));
         press('e');
-        check(on(heading) && caret().W() === 1 && caret().linespan.fe() === 'ref', 'e skipped a leading reference before prose');
+        check(on(heading) && caret().W() === 1 && caret().linespan.type === 'ref', 'e skipped a leading reference before prose');
         press('e');
         check(on(heading) && caret().W() === 3, 'second e missed the following word');
         press('0');
@@ -207,17 +213,18 @@ async function exercise(app, { record, destination, report, first, second, third
         const open = line.P(10);
         view.setSelectionRange(open, open);
         press('e');
-        check(on(heading) && caret().W() === 12 && caret().linespan.fe() === 'ref', 'e missed the enclosed reference');
+        check(on(heading) && caret().W() === 12 && caret().linespan.type === 'ref', 'e missed the enclosed reference');
         press('e');
-        check(on(heading) && caret().W() === 12 && caret().linespan.fe() === 'text', 'e skipped the closing parenthesis');
+        check(on(heading) && caret().W() === 12 && caret().linespan.type === 'text', 'e skipped the closing parenthesis');
         view.setSelectionRange(open, open);
         press('2');
         press('e');
-        check(on(heading) && caret().W() === 12 && caret().linespan.fe() === 'text', '2e missed the closing parenthesis');
+        check(on(heading) && caret().W() === 12 && caret().linespan.type === 'text', '2e missed the closing parenthesis');
         press('0');
         press('d');
         press('e');
-        check(line.ki() === 12 && line.In(0) === ' ' && line.In(1) === 'i', 'de deleted text after the reference');
+        check(line[api.length]() === 12 && line[api.grapheme](0) === ' ' && line[api.grapheme](1) === 'i',
+            'de deleted text after the reference');
         const ref = line.P(10);
         view.setSelectionRange(ref, ref);
         press('e');
@@ -301,11 +308,13 @@ async function smoke() {
     assert(installed.code === code, 'The installed plugin differs from this checkout. Sync or update it first.');
     const { collections } = await call('list_collections');
     const collection = resolve(collections, collectionName, 'collection').guid;
-    const { guid: record } = await call('create_record', { collection, title: `${name} test ${randomUUID()}` });
+    // The reference and named link must fit on one visual line, even in a split.
+    const run = randomUUID().slice(0, 8);
+    const { guid: record } = await call('create_record', { collection, title: `${name} test ${run}` });
     assert(record, 'Could not create the scratch note');
     let destination;
     try {
-        destination = (await call('create_record', { collection, title: `${name} target ${randomUUID()}` })).guid;
+        destination = (await call('create_record', { collection, title: `${name} target ${run}` })).guid;
         assert(destination, 'Could not create the link destination');
         return await testNote(call, installed, record, destination);
     } finally {

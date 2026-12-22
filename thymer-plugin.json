@@ -2,7 +2,7 @@
   "id": "ryjm.doom-thymer",
   "name": "doom-thymer",
   "author": "ryjm",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "type": "global",
   "description": "Doom-style modal editing, Emacs shortcuts and Avy jumps for Thymer on the web and desktop.",
   "homepage": "https://github.com/ryjm/doom-thymer",
