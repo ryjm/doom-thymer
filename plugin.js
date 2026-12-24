@@ -111,6 +111,7 @@ class EditingSession {
         this.data = app.data;
         this.events = app.events;
         this.workspaceGuid = app.getWorkspaceGuid();
+        this.userGuid = app.user.guid;
         this.web = web;
         this.mac = mac;
         this.listeners = new AbortController();
@@ -282,7 +283,7 @@ class EditingSession {
         const mode = this.state.mode === 'MARK' ? this.state.returnTo : this.state.mode;
         if (!keys) this.guide.hide();
         else if (!this.jump) {
-            map ??= this.readOnly ? browseMap : orgMaps[mode === 'LINE' ? 'VISUAL' : mode];
+            map ??= (this.readOnly ? readMaps : orgMaps)[mode === 'LINE' ? 'VISUAL' : mode];
             this.guide.update(keys, map, this.view);
         }
         const label = keys ? `${this.state.mode} ${keys}` : this.state.mode;
@@ -355,8 +356,7 @@ class EditingSession {
     }
 
     windowKey(key, component) {
-        // Collection and Search views own Space for Peek. Let Thymer handle it
-        // immediately; only a following w turns it into a window prefix.
+        // Let Thymer handle Peek immediately. A following w starts a window command.
         if (component && !this.keys) {
             const previous = this.peekSource;
             this.peekSource = key === ' ' ? component : null;
@@ -776,12 +776,12 @@ class EditingSession {
             }
         }
         const motion = this.commandMode && avyStarts.has(key);
-        if (event.repeat || this.keys || this.state.mode === 'MARK' || (this.readOnly ? !motion : !chordStarts.has(key))) {
+        if (event.repeat || this.keys || this.state.mode === 'MARK' || !chordStarts.has(key)) {
             return this.handle(view, key, event);
         }
-        const caret = motion && view.selection[api.caret]();
-        const ed = caret && NoteEditor.navigable(caret.list_item)
-            ? new NoteEditor(view, caret, event)
+        const caret = (motion || this.readOnly) && view.selection[api.caret]();
+        const ed = caret && (this.readOnly || NoteEditor.navigable(caret.list_item))
+            ? new NoteEditor(view, caret, event, this.readOnly)
             : NoteEditor.atCaret(view, event);
         const mode = this.state.mode;
         if (!ed || (!this.commandMode && !ed.collapsed)) return this.handle(view, key, event);
@@ -806,11 +806,10 @@ class EditingSession {
 
     completeChord(lead, event, command) {
         const { view, item, col } = lead.ed;
-        // Only Avy can complete from a read-only position. In Insert and
-        // Emacs modes the first character is real text and must be editable.
         const jump = this.commandMode && jumps[command];
-        if (jump ? !NoteEditor.navigable(item) : this.readOnly || !NoteEditor.writable(item)) return false;
-        if (lead.mode === 'INSERT' || lead.mode === 'EMACS') {
+        if (jump ? !NoteEditor.navigable(item) : !this.readOnly && !NoteEditor.writable(item)) return false;
+        // A read-only page never inserted the first letter of a chord.
+        if (!this.readOnly && (lead.mode === 'INSERT' || lead.mode === 'EMACS')) {
             const ed = NoteEditor.atCaret(view, event);
             if (!ed?.collapsed || item !== ed.item || ed.col !== col + 1 ||
                 !ed.eraseChordKey(col, lead.key, command === 'evil-escape')) return false;
@@ -824,7 +823,7 @@ class EditingSession {
         if (command === 'evil-escape') this.setMode('NORMAL');
         else if (command === 'prefix') this.pending(',,');
         else {
-            const ed = jump ? lead.ed : NoteEditor.atCaret(view, event);
+            const ed = jump || this.readOnly ? lead.ed : NoteEditor.atCaret(view, event);
             if (ed) this.command(ed, command);
         }
         return true;
@@ -887,22 +886,28 @@ class EditingSession {
         if (stack.length > 32) stack.shift();
     }
 
-    browse(view, key, event) {
-        if (key === 'C-z') {
-            if (!event.repeat) this.toggle();
-            return true;
-        }
-        if (!this.commandMode) return false;
-        const caret = view.selection[api.caret]();
-        if (!caret) return false;
-        const ed = new NoteEditor(view, caret, event);
-        const search = view.editorPanel;
-        if (this.windowKey(key, search.focusSearchResult ? search : null)) return true;
-        if (search.focusSearchResult && key === ' ') return false;
+    // Only intercept keys with a different meaning in a reader. Everything
+    // else, including incomplete prefixes, belongs to the regular keymap.
+    readerKey(ed, key, event) {
+        const search = ed.view.editorPanel.focusSearchResult && ed.view.editorPanel;
         const token = emacsKey(key);
+        if (search && !this.keys) {
+            const peek = this.peekSource === search;
+            this.peekSource = null;
+            if (peek && orgMaps.NORMAL.has(`SPC ${token}`)) {
+                search._()?.dismissNavigationPreview();
+                this.pending('SPC');
+                return;
+            }
+            if (key === ' ') {
+                this.peekSource = search;
+                return false;
+            }
+            if (key === 'Enter') return false;
+        }
         const sequence = this.keys ? `${this.keys} ${token}` : token;
         if (groupFolds.has(sequence)) {
-            const group = search.focusSearchResult && NoteEditor.resultGroup(ed.item);
+            const group = search && NoteEditor.resultGroup(ed.item);
             if (group || NoteEditor.foldedBlock(ed.item)) {
                 if (event.repeat) return true;
                 const command = groupFolds.get(sequence);
@@ -911,49 +916,26 @@ class EditingSession {
                 return true;
             }
         }
-        if (browseMap.has(sequence)) {
-            const command = browseMap.get(sequence);
-            if (!command) this.pending(sequence);
-            else {
-                this.pending('');
-                if (command === 'first line') ed.browseRows(0, 1);
-                else this.command(ed, command);
-            }
-            return true;
-        }
-        if (/^[1-9]\d*$/.test(this.keys + key)) {
-            this.pending(String(Math.min(1000, Number(this.keys + key))));
-            return true;
-        }
-        const prefix = this.keys;
-        if (prefix) this.pending('');
-        if (prefix && !/^\d+$/.test(prefix)) return true;
-        const count = Number(prefix) || 1;
+        if (this.keys && !/^\d+$/.test(this.keys)) return;
+        const count = Number(this.keys) || 1;
         switch (key) {
-            case 'j': case 'n': case 'C-n': ed.browseRows(count); break;
-            case 'k': case 'N': case 'C-p': ed.browseRows(-count); break;
-            case 'G': ed.browseRows(0, prefix ? count : Infinity); break;
+            case 'n': case 'C-n': ed.browseRows(count); break;
+            case 'N': case 'C-p': ed.browseRows(-count); break;
             case 'C-d': case 'C-u':
                 ed.browseRows(ed.pageLines(0.5) * (key === 'C-d' ? 1 : -1)); break;
             case 'C-f': case 'C-v': case 'C-b': case 'M-v':
                 ed.browseRows(ed.pageLines(1) * (key === 'C-b' || key === 'M-v' ? -1 : 1)); break;
-            case 'C-y': case 'C-e':
-                ed.scrollLine(key === 'C-y' ? 'evil-scroll-line-up' : 'evil-scroll-line-down'); break;
-            case 'h': case 'l': case 'w': case 'b': case 'e': case '0': case '^': case '$':
-                if (ed.item[api.hasText]() || NoteEditor.foldedBlock(ed.item)) ed.motion(key, count, false);
-                break;
             case 'Enter':
-                if (!NoteEditor.foldedBlock(ed.item) || search.focusSearchResult) return false;
+                if (!NoteEditor.foldedBlock(ed.item)) return;
                 if (!event.repeat) ed.fold('unfold');
                 break;
             case '/': case 'i':
-                if (search.focusQueryInput) search.focusQueryInput();
+                if (search) search.focusQueryInput();
                 else if (key === '/') desktopAction('search_panel', event);
                 break;
-            default:
-                // Keep native result preview, open, Escape, menus and arrows.
-                return key.length === 1 && key !== ' ';
+            default: return;
         }
+        if (this.keys) this.pending('');
         return true;
     }
 
@@ -969,7 +951,6 @@ class EditingSession {
             if (key === 'Enter' && !e.shiftKey && !view.editorPanel.focusSearchResult &&
                 view.selection.isCollapsed() && NoteEditor.followLink(view, e.repeat)) return true;
         }
-        if (this.readOnly) return this.browse(view, key, e);
         const insert = mode === 'INSERT' || mode === 'EMACS';
         if (key === 'C-z') {
             if (!e.repeat) this.toggle();
@@ -980,13 +961,26 @@ class EditingSession {
         const sequence = !this.keys && key === '.' ? this.lastEdit : this.keys + key;
         const allowReference = mode === 'NORMAL' && (sequence === 'u' || sequence === 'C-r' ||
             /^(?:[1-9]\d*)?(?:([dy])(?:[1-9]\d*)?\1?)?$/.test(sequence));
-        const ed = NoteEditor.atCaret(view, e, allowReference);
+        let ed = this.readOnly ? null : NoteEditor.atCaret(view, e, allowReference);
+        if (!ed) {
+            const caret = view.selection[api.caret]();
+            if (this.readOnly && !caret) return false;
+            // A reference or divider in a writable note has no editable text either.
+            if (this.readOnly || (mode === 'NORMAL' && (NoteEditor.onLink(caret) ||
+                (caret && !caret.list_item[api.hasText]() && key !== 'i')))) {
+                ed = new NoteEditor(view, caret, e, true);
+            }
+        }
         if (this.keys && (key === 'C-g' || key === 'Escape' || key === 'C-[')) {
             this.pending('');
             return true;
         }
         if (key === 'Escape' || key === 'C-[' || key === 'C-g') {
-            if (mode === 'EMACS' && key === 'Escape' && !this.keys) return false;
+            if (key === 'Escape' && mode === 'EMACS') return false;
+            if (key === 'Escape' && mode === 'NORMAL' && view.editorPanel.focusSearchResult && ed?.collapsed) {
+                this.peekSource = null;
+                return false;
+            }
             if (ed && !ed.collapsed) ed.collapse();
             else if (ed && mode === 'INSERT' && key !== 'C-g') ed.goto(ed.col - 1);
             const base = mode === 'MARK' ? this.state.returnTo : mode;
@@ -994,11 +988,6 @@ class EditingSession {
             return true;
         }
         if (!ed) {
-            // References and non-text rows can be browsed but not edited as text.
-            const caret = view.selection[api.caret]();
-            if (mode === 'NORMAL' && (NoteEditor.onLink(caret) || (caret && !caret.list_item[api.hasText]() && key !== 'i'))) {
-                return this.browse(view, key, e);
-            }
             if (this.commandMode && this.windowKey(key)) return true;
             // A caret between spans still belongs to the note.
             if (!this.commandMode || e.ctrlKey || e.altKey || key.length !== 1) {
@@ -1009,12 +998,16 @@ class EditingSession {
             if (key === 'j' || key === 'k') NoteEditor.navigate(view, e, key);
             return true;
         }
+        if (ed.readOnly && mode === 'NORMAL') {
+            const handled = this.readerKey(ed, key, e);
+            if (handled !== undefined) return handled;
+        }
         const base = mode === 'MARK' ? this.state.returnTo : mode;
         const map = orgMaps[base === 'LINE' ? 'VISUAL' : base];
         const token = emacsKey(key);
         const seq = this.keys ? `${this.keys} ${token}` : token;
         if (this.keys === 'M-o') {
-            if (!ed.outline(key)) this.pending('');
+            if ((ed.readOnly && key === ';') || !ed.outline(key)) this.pending('');
             return true;
         }
         if (this.keys.startsWith('Embrace')) return this.embrace(ed, key);
@@ -1077,6 +1070,7 @@ class EditingSession {
         }
         if (key === 'M-w' || key === 'C-w' || key === 'M-d' || key === 'C-k' ||
             key === 'C-S-k' || key === 'C-backspace' || key === 'C-delete' || key === 'C-S-backspace') {
+            if (ed.readOnly && key !== 'M-w') return true;
             if (ed.collapsed) {
                 if (key === 'C-w') ed.wordRange(-1);
                 if (key === 'M-d' || key === 'C-delete') ed.wordRange(1);
@@ -1087,17 +1081,17 @@ class EditingSession {
             this.finishRegion();
             return true;
         }
-        if (key === 'C-y' && this.register) {
+        if (!ed.readOnly && key === 'C-y' && this.register) {
             ed.paste(this.register, 'caret');
             return true;
         }
         if (key === 'C-o') {
-            ed.openBelow(true);
+            if (!ed.readOnly) ed.openBelow(true);
             return true;
         }
         if (insert || mode === 'MARK') {
             if (mode === 'MARK') this.setMode(this.state.returnTo);
-            if (key === 'C-d') {
+            if (!ed.readOnly && key === 'C-d') {
                 if (ed.collapsed) ed.span(0, 1);
                 ed.apply('d');
                 return true;
@@ -1105,7 +1099,7 @@ class EditingSession {
             return false;
         }
         if (key === 'C-r') {
-            desktopAction('redo', e);
+            if (!ed.readOnly) desktopAction('redo', e);
             return true;
         }
         if (key === 'C-d' || key === 'C-u') {
@@ -1134,6 +1128,7 @@ class EditingSession {
     }
 
     command(ed, name) {
+        if (ed.readOnly && writesPage(name)) return;
         if (jumps[name]) return new EditorJump(this, ed, jumps[name]).start();
         if (name === 'evil-window-exchange') return this.windowCommand(ed, 'exchange');
         const action = editorActions[name];
@@ -1153,7 +1148,7 @@ class EditingSession {
                 let { item, row = 0 } = this.state.head;
                 while ((item = item[step < 0 ? api.previous : api.next])) {
                     row += step;
-                    if (item.state.type !== 'heading' || !NoteEditor.writable(item)) continue;
+                    if (item.state.type !== 'heading' || !NoteEditor.navigable(item)) continue;
                     this.state.head = { item, row, col: 0 };
                     ed.visual(this.state);
                     break;
@@ -1182,7 +1177,7 @@ class EditingSession {
             case 'org-toggle-item': return ed.toggleType('ulist');
             case 'mark-whole-buffer': {
                 const items = ed.item.parent_container.getItems();
-                const first = items.find(NoteEditor.writable), last = items.findLast(NoteEditor.writable);
+                const first = items.find(NoteEditor.navigable), last = items.findLast(NoteEditor.navigable);
                 if (first && last) ed.select(first[api.position](0), last[api.position](-1));
                 return;
             }
@@ -1310,7 +1305,7 @@ class EditingSession {
             else desktopAction('launch_cmdpal_jump', ed.event);
             return;
         }
-        const user = this.data.getActiveUsers().find(u => u.guid === ed.view.universe.userId);
+        const user = this.data.getActiveUsers().find(u => u.guid === this.userGuid);
         if (!user) return;
         const date = new Date();
         if (day === 'note') {
@@ -1355,6 +1350,7 @@ class EditingSession {
         if (this.keys) this.pending('');
         const visual = this.state.mode === 'VISUAL' || this.state.mode === 'LINE';
         if (visual && ['d', 'x', 'c', 'y'].includes(keys)) {
+            if (ed.readOnly && keys !== 'y') return;
             const ok = this.edit(ed, keys === 'x' ? 'd' : keys);
             this.setMode(ok && keys === 'c' ? 'INSERT' : 'NORMAL');
             return;
@@ -1366,7 +1362,7 @@ class EditingSession {
         const [, times, op, inner, motion] = keys.match(/^([1-9]\d*)?([dyc])?([1-9]\d*)?(.+)$/);
         const count = Math.min(100, (Number(times) || 1) * (Number(inner) || 1));
         if (op) {
-            if (visual || !ed.collapsed) return;
+            if (visual || !ed.collapsed || (ed.readOnly && op !== 'y')) return;
             if (motion === op) {
                 if (op === 'c' && count === 1 && !ed.length) return this.setMode('INSERT');
                 ed.lines(count, false, op === 'c');
@@ -1397,6 +1393,19 @@ class EditingSession {
             }
             return;
         }
+        // Resolve motions and copies before any command that could change the page.
+        switch (motion) {
+            case 'gg': case 'G':
+                if (ed.readOnly) ed.browseRows(0, times ? count : motion === 'G' ? Infinity : 1);
+                else ed.buffer(motion === 'G', times && count);
+                return;
+            case 'za': return ed.fold('toggle');
+            case 'zM': return ed.action('nav.foldContainer');
+            case 'zR': return ed.action('nav.unfoldContainer');
+            case 'j': case 'k': return ed.browseRows(motion === 'j' ? count : -count);
+            case 'Y': return this.normal(ed, 'y$');
+        }
+        if (ed.readOnly) return ed.motion(motion, count, false);
         switch (motion) {
             case 'i': case 'a': case 'I': case 'A': case 'o': case 'O':
                 if (motion === 'a') ed.goto(ed.col + 1);
@@ -1409,19 +1418,12 @@ class EditingSession {
             case 'u': desktopAction('undo', ed.event); break;
             case 'p': case 'P': if (this.register) ed.paste(this.register, motion); break;
             case '.': if (this.lastEdit) this.normal(ed, this.lastEdit); break;
-            case 'D': case 'C': case 'Y': this.normal(ed, ({ D: 'd$', C: 'c$', Y: 'y$' })[motion]); break;
+            case 'D': case 'C': this.normal(ed, motion === 'D' ? 'd$' : 'c$'); break;
             case 'x': case 'X':
                 if (!ed.collapsed) return;
                 if (motion === 'X') ed.span(-count, 0);
                 else ed.span(0, count);
                 if (this.edit(ed, 'd')) this.lastEdit = keys;
-                break;
-            case 'gg': case 'G': ed.buffer(motion === 'G', times && count); break;
-            case 'za': ed.fold('toggle'); break;
-            case 'zM': ed.action('nav.foldContainer'); break;
-            case 'zR': ed.action('nav.unfoldContainer'); break;
-            case 'j': case 'k':
-                NoteEditor.navigate(ed.view, ed.event, motion, count);
                 break;
             default:
                 if (/^r.$/u.test(motion)) ed.replace(motion.slice(1));
@@ -1950,7 +1952,8 @@ class PrefixDisplay {
             q: 'fold all', t: 'fold all', a: 'unfold all', c: 'fold', d: 'fold', l: 'fold children',
             e: 'unfold', i: 'unfold', s: 'expand subtree', k: 'expand subtree', o: 'fold others',
             u: 'parent', b: 'previous sibling', f: 'next sibling', n: 'next heading', p: 'previous heading',
-            ';': 'new heading', z: 'exit outline',
+            ...(map === orgMaps.NORMAL || map === orgMaps.VISUAL || map === orgMaps.EMACS ? { ';': 'new heading' } : {}),
+            z: 'exit outline',
         };
         if (keys === 'Embrace') return { a: '+add pair', c: '+change pair', d: '+delete pair' };
         if (keys === 'Embrace a' && !hasSelection) return { w: '+word', s: '+symbol' };
@@ -1960,11 +1963,11 @@ class PrefixDisplay {
             for (const [key, [left, right]] of Object.entries(pairs)) next[key] = `${action} ${left}text${right}`;
             return next;
         }
-        if (map === orgMaps.NORMAL) {
+        if (map === orgMaps.NORMAL || map === readMaps.NORMAL) {
             if (/^\d*g$/.test(keys)) next.g = keys === 'g' ? 'first line' : 'go to line';
             if (/^\d*z$/.test(keys)) Object.assign(next, { a: 'toggle fold', M: 'fold all', R: 'unfold all' });
             const operator = keys.match(/^\d*([dcy])(\d*)([ia]?)$/);
-            if (operator && !hasSelection) {
+            if (operator && !hasSelection && (map === orgMaps.NORMAL || operator[1] === 'y')) {
                 const [, op, count, object] = operator;
                 if (object) return { w: object === 'i' ? 'inner word' : 'around word' };
                 Object.assign(next, {
@@ -2218,6 +2221,13 @@ const orgBindings = [
     ["v", "evil-downcase", "u", "g u"]
 ];
 
+function bindSequence(map, sequence, command) {
+    for (let i = sequence.indexOf(' '); i !== -1; i = sequence.indexOf(' ', i + 1)) {
+        map.set(sequence.slice(0, i), null);
+    }
+    map.set(sequence, command);
+}
+
 const orgMaps = { NORMAL: new Map(), VISUAL: new Map(), INSERT: new Map(), EMACS: new Map() };
 for (const [state, map] of Object.entries(orgMaps)) {
     for (const [states, command, ...sequences] of orgBindings) {
@@ -2227,10 +2237,7 @@ for (const [state, map] of Object.entries(orgMaps)) {
                 const leader = sequence.startsWith('SPC m ') ? 'M-SPC m ' : 'C-c ';
                 sequence = sequence.replace(/^SPC (m )?/, leader);
             }
-            for (let i = sequence.indexOf(' '); i !== -1; i = sequence.indexOf(' ', i + 1)) {
-                map.set(sequence.slice(0, i), null);
-            }
-            map.set(sequence, command);
+            bindSequence(map, sequence, command);
         }
     }
 }
@@ -2608,6 +2615,29 @@ const editorActions = {
     'org-shifttab': 'nav.toggleFoldContainer', '+org/hide-next-fold-level': 'nav.foldCascade',
     '+org/show-next-fold-level': 'nav.unfoldCascade',
 };
+
+const pageEdits = new Set([
+    'thymer/promote-selection', 'org-roam-node-insert', 'org-todo', 'org-schedule', 'org-deadline',
+    'org-time-stamp', 'org-toggle-heading', 'org-toggle-item', 'org-ctrl-c-ctrl-c', 'org-meta-return',
+    'crux-rename-file-and-buffer', 'crux-smart-open-line', '+org/insert-item-below', '+org/shift-return',
+    'crux-duplicate-current-line-or-region', 'crux-upcase-region', 'crux-downcase-region',
+    'crux-capitalize-region', 'evil-upcase', 'evil-downcase', 'embrace-commander', 'evil-surround-region',
+    'kill-region', 'evil-delete-back-to-indentation', 'evil-copy-from-above',
+]);
+
+function writesPage(command) {
+    return pageEdits.has(command) || editorActions[command]?.startsWith('editor.');
+}
+
+// Which-key should advertise only usable commands and their prefixes.
+const readMaps = {};
+for (const mode of ['NORMAL', 'VISUAL', 'EMACS']) {
+    const map = readMaps[mode] = new Map();
+    for (const [sequence, command] of orgMaps[mode]) {
+        if (command && !writesPage(command)) bindSequence(map, sequence, command);
+    }
+}
+
 const once = new Set(['evil-quit', 'kill-current-buffer', '+workspace/close-window-or-workspace',
     'org-capture', 'org-roam-capture', 'thymer/promote-selection', 'org-cycle', 'org-todo', 'org-toggle-checkbox', 'crux-duplicate-current-line-or-region']);
 const pairs = {
@@ -2844,7 +2874,8 @@ class NoteEditor {
         return NoteEditor.writableLine(item) && !item.isRef();
     }
 
-    constructor(view, caret, event) {
+    constructor(view, caret, event, readOnly = false) {
+        this.readOnly = readOnly;
         this.view = view;
         this.event = event;
         this.item = caret.list_item;
@@ -3043,7 +3074,7 @@ class NoteEditor {
     find(text, reverse) {
         const step = reverse ? -1 : 1;
         for (let item = this.item; item; item = item[reverse ? api.previous : api.next]) {
-            if (!NoteEditor.writable(item) || !item[api.hasText]()) continue;
+            if (!NoteEditor.navigable(item) || !item[api.hasText]()) continue;
             const last = item[api.length]() - text.length;
             const start = item === this.item ? this.col + step : reverse ? last : 0;
             for (let i = reverse ? Math.min(start, last) : start; i >= 0 && i <= last; i += step) {
@@ -3151,10 +3182,17 @@ class NoteEditor {
         return allowed && next.parent_block === item.parent_block && next[api.depth]() === item[api.depth]() ? next : null;
     }
 
+    static nextVisible(item, backward) {
+        const direction = backward ? api.previous : api.next;
+        let next = item[direction];
+        while (next && !NoteEditor.navigable(next)) next = next[direction];
+        return next;
+    }
+
     lines(count, backward = false, keepLine = false) {
         let end = this.item;
         for (let i = 1; i < count; i++) {
-            const next = NoteEditor.adjacent(end, backward, !keepLine);
+            const next = this.readOnly ? NoteEditor.nextVisible(end, backward) : NoteEditor.adjacent(end, backward, !keepLine);
             if (!next) break;
             end = next;
         }
@@ -3207,7 +3245,7 @@ class NoteEditor {
         else if (motion === 'l') col = Math.min(length, col + count);
         else for (let i = 0; i < count; i++) {
             if (motion === 'j' || motion === 'k') {
-                const next = NoteEditor.adjacent(item, motion === 'k');
+                const next = this.readOnly ? NoteEditor.nextVisible(item, motion === 'k') : NoteEditor.adjacent(item, motion === 'k');
                 if (!next) break;
                 item = next;
                 row += motion === 'k' ? -1 : 1;
@@ -3272,9 +3310,7 @@ class NoteEditor {
                 continue;
             }
             // Only cursor motion can cross rows here, never an operator.
-            const direction = backward ? api.previous : api.next;
-            let next = item[direction];
-            while (next && !NoteEditor.navigable(next)) next = next[direction];
+            const next = NoteEditor.nextVisible(item, backward);
             if (!next) {
                 col = backward ? 0 : Math.max(0, item[api.length]() - 1);
                 break;
@@ -3324,20 +3360,22 @@ class NoteEditor {
     apply(op) {
         // Thymer treats a collapsed cut as an entire item, including folded children.
         const selection = this.view.selection;
-        if (this.collapsed || !this.focused() || !selection[api.canEdit]()) return null;
+        if (this.collapsed || !this.focused() || (this.readOnly ? op !== 'y' : !selection[api.canEdit]())) return null;
         const range = selection[api.range]();
         if (!range || range[api.invalid]()) return null;
         const a = range.first_pos, b = range.last_pos;
         const line = a.lr === 'B' && b.lr === 'E';
         const structural = line || a.list_item !== b.list_item;
         if (!line && (!a.linespan || !b.linespan)) return this.collapse();
-        for (const item of range[api.items]()) {
-            const allowed = line ? NoteEditor.writableLine(item) : NoteEditor.writable(item);
-            if (!allowed || item.parent_block !== a.list_item.parent_block ||
-                (structural && (item.is_folded || item.firstChild() || item[api.depth]() !== a.list_item[api.depth]()))) {
-                // Do not leave a rejected selection for the next typed character to replace.
-                this.collapse();
-                return null;
+        if (!this.readOnly) {
+            for (const item of range[api.items]()) {
+                const allowed = line ? NoteEditor.writableLine(item) : NoteEditor.writable(item);
+                if (!allowed || item.parent_block !== a.list_item.parent_block ||
+                    (structural && (item.is_folded || item.firstChild() || item[api.depth]() !== a.list_item[api.depth]()))) {
+                    // Don't leave a rejected selection for the next typed character to replace.
+                    this.collapse();
+                    return null;
+                }
             }
         }
         const clip = { line, thymerJson: JSON.stringify(range[api.fragment]()) };

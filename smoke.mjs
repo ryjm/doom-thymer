@@ -26,7 +26,7 @@ async function request(name, args = {}) {
     return JSON.parse(text);
 }
 
-// Runs inside Thymer's temporary preview. Never send a key to another page.
+// Runs inside Thymer's temporary preview. Send keys only to the scratch panel.
 async function exercise(app, { record, destination, report, first, second, third, links, url, block, child, heading }) {
     const output = await app.data.getLineItem(report);
     const active = () => app.ui.getActivePanel();
@@ -56,9 +56,10 @@ async function exercise(app, { record, destination, report, first, second, third
         const column = () => caret()[api.column]();
         const on = id => caret().list_item.state.guid === id;
         const input = globalThis.g_virtual_input;
+        const changelog = () => panel.getType() === 'static_text_panel' && panel.getNavigation().subId === 'changelog';
         function focusedPage(page) {
             const current = active();
-            return current?.getId() === panel.getId() && current.getActiveRecord()?.guid === page &&
+            return current?.getId() === panel.getId() && (page === 'changelog' ? changelog() : current.getActiveRecord()?.guid === page) &&
                 input.view?.hasFocus() && document.activeElement === input.$wrapper &&
                 input.view === current._getPanel().getBody().getPanelBodyComponent().listview;
         }
@@ -247,6 +248,37 @@ async function exercise(app, { record, destination, report, first, second, third
         await expectPage(destination, 'Enter did not open the referenced page in the same panel');
         press('o', { code: 'KeyO', ctrlKey: true }, destination);
         await expectPage(record, 'Ctrl+O did not return from the blank page to the source note');
+
+        const source = panel.getNavigation();
+        const readKey = key => press(key, {}, 'changelog');
+        try {
+            panel.navigateTo({ type: 'static_text_panel', subId: 'changelog', rootId: null, workspaceGuid: app.getWorkspaceGuid() });
+            await expectPage('changelog', 'Changelog did not open in the scratch panel');
+            const reader = input.view;
+            const row = reader.getItems().find(i => i[api.visible]() && i[api.length]() > 2 && i[api.grapheme](0));
+            check(row && !reader.container[api.writable](), 'Expected read-only changelog text');
+            const start = row[api.position](0);
+            reader.setSelectionRange(start, start);
+            const expected = row[api.grapheme](0) + row[api.grapheme](1);
+            readKey('v');
+            readKey('l');
+            check(!reader.selection.isCollapsed(), 'Visual selection failed on the changelog');
+            readKey('y');
+            readKey('i');
+            check(session.state.mode === 'NORMAL' && reader.selection.isCollapsed(), 'Read-only page entered Insert mode');
+            press('o', { code: 'KeyO', ctrlKey: true }, 'changelog');
+            await expectPage(record, 'Ctrl+O did not return from the changelog');
+            const noteView = input.view;
+            const firstLine = noteView.getItems().find(i => i.state.guid === first);
+            const begin = firstLine[api.position](0);
+            noteView.setSelectionRange(begin, begin);
+            press('P');
+            await frame();
+            check(firstLine[api.grapheme](0) + firstLine[api.grapheme](1) === expected,
+                'Paste missed the text yanked from the changelog');
+        } finally {
+            if (changelog()) panel.navigateTo(source);
+        }
         await output.setSegments([{ type: 'text', text: session.mac ? 'pass macOS' : 'pass Linux' }]);
     } catch (error) {
         await output.setSegments([{ type: 'text', text: `fail: ${error.message}` }]);
@@ -337,7 +369,7 @@ async function smoke() {
 
 try {
     const status = await smoke();
-    console.log(`${status}: j/k, page header, Insert, AltGraph, Ctrl+F, Alt+F, Escape, Visual, delete, undo, Avy, folded notes, links`);
+    console.log(`${status}: j/k, page header, Insert, AltGraph, Ctrl+F, Alt+F, Escape, Visual, delete, undo, Avy, folded notes, links, changelog`);
     console.log(`SHA-256 ${createHash('sha256').update(code).digest('hex')}`);
 } catch (error) {
     console.error(error.cause?.code === 'ECONNREFUSED'

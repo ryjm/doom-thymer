@@ -46,6 +46,8 @@ Browsers can reserve shortcuts before Thymer sees them. Use `Space w` instead of
 
 Pause after `Space`, `g s`, or `z` for the available keys. In Search, `Esc` moves from the query to the results. `/` returns to the query.
 
+Read-only pages such as the changelog use the same shortcuts for navigation, selection, copying, folding and panel commands. Commands that would change the page stay disabled.
+
 From the title, properties, or backlinks, `gg` and `G` jump to the first and last lines of the note. On a property or title, `i` starts editing. In Tasks, `j` and `k` move between rows in Normal mode instead of scheduling a task.
 
 <details>
