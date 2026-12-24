@@ -93,7 +93,7 @@ Quick chords work while typing, too. `jj` leaves Insert mode. If a letter pair t
 
 ## Compatibility and checks
 
-The plugin uses Thymer's internal editor and sidebar APIs. If an update breaks movement, turn off **doom-thymer** in **Global Plugins** and report the browser or app version, OS, mode, and key sequence.
+The plugin checks Thymer’s editor when a page opens. If the status bar says **Doom off: incompatible editor**, native typing stays available. Check for a plugin update. If the warning persists, report its tooltip, your OS and the key sequence.
 
 Run `node check.mjs` with Node.js 22+ and `curl` to validate the package and Linux profile. `--emacs` compares bindings with a running Doom server. `--hyprland FILE` checks a Hyprland Nix file instead of the live session.
 

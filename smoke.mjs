@@ -45,13 +45,15 @@ async function exercise(app, { record, destination, report, first, second, third
             .map(a => a.finished));
         await frame();
         const view = panel._getPanel().getBody().getPanelBodyComponent().listview;
+        check(app.editing.prepareEditor(view), 'Thymer editor is incompatible');
         const item = view.getItems().find(i => i.state.guid === first);
         check(item && view.container[api.writable](), 'Scratch note is not writable');
-        const position = item.P(0);
+        const position = item[api.position](0);
         view[api.focus]();
         view.setSelectionRange(position, position);
         await frame();
-        const caret = () => view.selection.Y();
+        const caret = () => view.selection[api.caret]();
+        const column = () => caret()[api.column]();
         const on = id => caret().list_item.state.guid === id;
         const input = globalThis.g_virtual_input;
         function focusedPage(page) {
@@ -112,11 +114,11 @@ async function exercise(app, { record, destination, report, first, second, third
         check(session.state.mode === 'INSERT', 'i did not enter Insert mode');
         const symbol = press('∂', { altKey: true, code: 'KeyD', modifierAltGraph: true });
         check(symbol.getModifierState('AltGraph'), 'This client cannot simulate AltGraph');
-        check(item[api.length]() === 11 && caret().W() === 0, 'AltGraph+D edited the note');
+        check(item[api.length]() === 11 && column() === 0, 'AltGraph+D edited the note');
         press('f', { ctrlKey: true, code: 'KeyF' });
-        check(caret().W() === 1, 'Ctrl+F did not move one character');
+        check(column() === 1, 'Ctrl+F did not move one character');
         press(session.mac ? 'ƒ' : 'f', { altKey: true, code: 'KeyF' });
-        check(caret().W() === 5, 'Alt+F did not reach the end of Alpha');
+        check(column() === 5, 'Alt+F did not reach the end of Alpha');
         press('Escape');
         check(session.state.mode === 'NORMAL', 'Escape did not return to Normal mode');
         press('0');
@@ -124,7 +126,7 @@ async function exercise(app, { record, destination, report, first, second, third
         press('e');
         await frame();
         await frame();
-        const glyph = item.P(4).getBoundingClientRect();
+        const glyph = item[api.position](4).getBoundingClientRect();
         const cursor = view.selection._caret.$caret.getBoundingClientRect();
         check(!view.selection.isCollapsed() && glyph.width > 0 &&
             Math.abs(cursor.left - glyph.left) < 1 && Math.abs(cursor.width - glyph.width) < 1,
@@ -146,32 +148,40 @@ async function exercise(app, { record, destination, report, first, second, third
         press('0');
         press('2');
         press('w');
-        check(on(links) && caret().W() === 0, '2w missed the page reference after plain text');
+        check(on(links) && column() === 0, '2w missed the page reference after plain text');
         press('w');
-        check(on(links) && caret().W() === 1, 'w skipped the adjacent named link');
+        check(on(links) && column() === 1, 'w skipped the adjacent named link');
         press('b');
-        check(on(links) && caret().W() === 0, 'b skipped the page reference');
+        check(on(links) && column() === 0, 'b skipped the page reference');
         press('e');
-        check(on(links) && caret().W() === 1 && caret().linespan.type === 'ref', 'e missed the end of the reference');
+        check(on(links) && column() === 1 && caret().linespan.type === 'ref', 'e missed the end of the reference');
         press('e');
-        check(on(links) && caret().W() === 2 && caret().linespan.type === 'linkobj', 'e missed the end of the named link');
+        check(on(links) && column() === 2 && caret().linespan.type === 'linkobj', 'e missed the end of the named link');
         press('w');
-        check(on(url) && caret().W() === 0, 'w missed the URL');
+        check(on(url) && column() === 0, 'w missed the URL');
         press('l');
-        check(on(url) && caret().W() === 1, 'l did not advance inside the URL');
+        check(on(url) && column() === 1, 'l did not advance inside the URL');
         press('h');
         press('b');
-        check(on(links) && caret().W() === 1, 'b did not return to the last link');
+        check(on(links) && column() === 1, 'b did not return to the last link');
         press('0');
+        // Native vertical motions follow visual lines. A reference can wrap
+        // even though its label occupies a single editor column.
+        const linkTop = caret().getBoundingClientRect().top;
         press('j');
+        if (on(links)) {
+            check(column() === 1 && caret().getBoundingClientRect().top > linkTop, 'j stalled on the wrapped reference');
+            press('j', { repeat: true });
+        }
         check(on(url), 'j did not leave the reference');
         press('k', { repeat: true });
         check(on(links), 'k did not return from the URL');
+        press('0');
         press('b');
-        check(on(third) && caret().W() === 6, 'b did not return to plain text');
+        check(on(third) && column() === 6, 'b did not return to plain text');
 
         const note = view.getItems().find(i => i.state.guid === block);
-        const start = note.firstChild().P(0);
+        const start = note.firstChild()[api.position](0);
         view.setSelectionRange(start, start);
         press('z');
         press('c');
@@ -201,31 +211,31 @@ async function exercise(app, { record, destination, report, first, second, third
         check(on(child) && !note.is_folded, 'za did not reopen the note');
 
         const line = view.getItems().find(i => i.state.guid === heading);
-        view.setSelectionRange(line.P(0), line.P(0));
+        view.setSelectionRange(line[api.position](0), line[api.position](0));
         press('e');
-        check(on(heading) && caret().W() === 1 && caret().linespan.type === 'ref', 'e skipped a leading reference before prose');
+        check(on(heading) && column() === 1 && caret().linespan.type === 'ref', 'e skipped a leading reference before prose');
         press('e');
-        check(on(heading) && caret().W() === 3, 'second e missed the following word');
+        check(on(heading) && column() === 3, 'second e missed the following word');
         press('0');
         press('2');
         press('e');
-        check(on(heading) && caret().W() === 3, '2e disagreed with two e motions');
-        const open = line.P(10);
+        check(on(heading) && column() === 3, '2e disagreed with two e motions');
+        const open = line[api.position](10);
         view.setSelectionRange(open, open);
         press('e');
-        check(on(heading) && caret().W() === 12 && caret().linespan.type === 'ref', 'e missed the enclosed reference');
+        check(on(heading) && column() === 12 && caret().linespan.type === 'ref', 'e missed the enclosed reference');
         press('e');
-        check(on(heading) && caret().W() === 12 && caret().linespan.type === 'text', 'e skipped the closing parenthesis');
+        check(on(heading) && column() === 12 && caret().linespan.type === 'text', 'e skipped the closing parenthesis');
         view.setSelectionRange(open, open);
         press('2');
         press('e');
-        check(on(heading) && caret().W() === 12 && caret().linespan.type === 'text', '2e missed the closing parenthesis');
+        check(on(heading) && column() === 12 && caret().linespan.type === 'text', '2e missed the closing parenthesis');
         press('0');
         press('d');
         press('e');
         check(line[api.length]() === 12 && line[api.grapheme](0) === ' ' && line[api.grapheme](1) === 'i',
             'de deleted text after the reference');
-        const ref = line.P(10);
+        const ref = line[api.position](10);
         view.setSelectionRange(ref, ref);
         press('e');
         press('Enter');
@@ -308,7 +318,6 @@ async function smoke() {
     assert(installed.code === code, 'The installed plugin differs from this checkout. Sync or update it first.');
     const { collections } = await call('list_collections');
     const collection = resolve(collections, collectionName, 'collection').guid;
-    // The reference and named link must fit on one visual line, even in a split.
     const run = randomUUID().slice(0, 8);
     const { guid: record } = await call('create_record', { collection, title: `${name} test ${run}` });
     assert(record, 'Could not create the scratch note');

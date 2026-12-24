@@ -136,11 +136,10 @@ class EditingSession {
             }
         });
         this.searchObservers = new Map();
-        for (const panel of this.ui.getPanels()) this.watchSearch(panel);
         this.closeHandler = this.events.on('panel.closed', ({ panel }) => this.stopWatchingSearch(panel.getId()));
         this.navigationHandler = this.events.on('panel.navigated', ({ panel }) => {
             if (panel.getId() === this.activePanel) this.reset();
-            this.watchSearch(panel);
+            this.watchPanel(panel);
         });
         const listen = (type, fn) => window.addEventListener(type, fn, {
             capture: true, signal: this.listeners.signal,
@@ -165,17 +164,43 @@ class EditingSession {
             if (e.target === window || e.target.id === 'virtualinput-wrapper' ||
                 (this.keys && e.target.matches?.(backlinkControls))) this.reset();
         });
+        for (const panel of this.ui.getPanels()) this.watchPanel(panel);
     }
 
-    dispose() {
+    disconnect() {
+        if (this.listeners.signal.aborted) return;
         this.listeners.abort();
         this.cancelInput();
         this.events.off(this.focusHandler);
         this.events.off(this.navigationHandler);
         this.events.off(this.closeHandler);
         this.searchObservers.forEach(({ observer }) => observer.disconnect());
+        this.searchObservers.clear();
         this.toggleCommand.remove();
+    }
+
+    dispose() {
+        this.disconnect();
         this.status.remove();
+    }
+
+    disable(error) {
+        this.disconnect();
+        this.status.setLabel('Doom off: incompatible editor');
+        this.status.setTooltip(`Update doom-thymer. ${error.message}`);
+        console.error('doom-thymer:', error.message);
+    }
+
+    prepareEditor(view) {
+        if (this.listeners.signal.aborted) return false;
+        if (api) return true;
+        try {
+            api = detectEditor(view);
+            return true;
+        } catch (error) {
+            this.disable(error);
+            return false;
+        }
     }
 
     stopWatchingSearch(id) {
@@ -183,7 +208,11 @@ class EditingSession {
         this.searchObservers.delete(id);
     }
 
-    watchSearch(panel) {
+    watchPanel(panel) {
+        if (this.listeners.signal.aborted) return;
+        const body = panel._getPanel()?.getBody()?.getPanelBodyComponent();
+        // A newly opened panel may not have a selection until its first paint.
+        if (body?.listview?.selection?._range?.first_pos && !this.prepareEditor(body.listview)) return;
         const id = panel.getId();
         const counter = panel.getType() === 'search_panel' && panel.getElement()?.querySelector('.search-panel-results-count');
         if (counter && this.searchObservers.get(id)?.counter === counter) return;
@@ -192,14 +221,13 @@ class EditingSession {
 
         // Results arrive while the query input still owns focus. Thymer reuses
         // the list view, but replaces its virtual document for each result set.
-        const search = panel._getPanel?.().getBody().getPanelBodyComponent();
         let previous;
         const foldResults = () => {
-            const view = search?.listview;
+            const view = body?.listview;
             const results = view?.container?.container_state;
             if (!results || results === previous || view.universe.workspaceGuid !== this.workspaceGuid) return;
             previous = results;
-            if (view.getItems().some(NoteEditor.isResultGroup)) {
+            if (view.getItems().some(NoteEditor.isResultGroup) && this.prepareEditor(view)) {
                 view.action_handler[api.run]('', 'nav.foldContainer', new Event('search-results'));
             }
         };
@@ -222,6 +250,7 @@ class EditingSession {
     }
 
     toggle() {
+        if (this.listeners.signal.aborted) return;
         const mode = this.state.mode === 'MARK' ? this.state.returnTo : this.state.mode;
         this.setMode(mode === 'EMACS' ? 'NORMAL' : 'EMACS');
     }
@@ -317,12 +346,9 @@ class EditingSession {
             this.dispatching = true;
             if (this.dispatch(focus, key, e)) this.consume(e);
         } catch (error) {
-            // A changed host contract must not leave a partly working command mode active.
-            this.listeners.abort();
-            this.cancelInput();
+            // A command may already have edited the note. Do not replay it.
+            this.disable(error);
             this.consume(e);
-            this.status.setLabel('Editing disabled');
-            console.error('doom-thymer:', error.message);
         } finally {
             this.dispatching = false;
         }
@@ -587,6 +613,7 @@ class EditingSession {
         const backlinks = component === body.backrefsFooter && target.matches(backlinkControls) &&
             component.hasFocus() && (!component.referencesCardMenuDropdown || component.referencesCardMenuDropdown.isDestroyed());
         if (!title && !props && !taskRow && !buttons && !backlinks) return false;
+        if (body.listview && !this.prepareEditor(body.listview)) return false;
         if (key === 'C-z') {
             if (!event.repeat) this.toggle();
             return true;
@@ -707,8 +734,9 @@ class EditingSession {
 
     releaseLead(lead) {
         const { ed, key } = lead;
-        if (!ed.focused() || this.state.mode !== lead.mode || this.keys || ed.view[api.menu]()?.dropdown ||
-            ed.view.selection.Y()?.list_item !== ed.item || ed.view.selection.Y().W() !== ed.col) return;
+        if (!ed.focused() || this.state.mode !== lead.mode || this.keys || ed.view[api.menu]()?.dropdown) return;
+        const caret = ed.view.selection[api.caret]();
+        if (caret?.list_item !== ed.item || caret[api.column]() !== ed.col) return;
         if (key === 'j' || key === 'k') return NoteEditor.navigate(ed.view, ed.event, key);
         if (NoteEditor.editable(ed.view) && ed.view.selection[api.canEdit]() && ed.item[api.length]() === ed.length) {
             this.normal(ed, key);
@@ -751,7 +779,7 @@ class EditingSession {
         if (event.repeat || this.keys || this.state.mode === 'MARK' || (this.readOnly ? !motion : !chordStarts.has(key))) {
             return this.handle(view, key, event);
         }
-        const caret = motion && view.selection.Y();
+        const caret = motion && view.selection[api.caret]();
         const ed = caret && NoteEditor.navigable(caret.list_item)
             ? new NoteEditor(view, caret, event)
             : NoteEditor.atCaret(view, event);
@@ -762,7 +790,7 @@ class EditingSession {
         // can hand focus to the title or backlinks before the chord completes.
         const leavesEditor = mode === 'NORMAL' && !view.editorPanel.focusSearchResult &&
             ((key === 'k' && view.editorPanel.propseditor && ed.item === view[api.first]()) ||
-             (key === 'j' && view.editorPanel.backrefsFooter?.ee() && ed.item === view[api.last]()));
+             (key === 'j' && view.editorPanel.backrefsFooter && ed.item === view[api.last]()));
         if (leavesEditor || (mode === 'NORMAL' && key === 'D') || (first.head && key === 'd')) {
             this.lead = first;
             first.timer = setTimeout(() => {
@@ -865,7 +893,7 @@ class EditingSession {
             return true;
         }
         if (!this.commandMode) return false;
-        const caret = view.selection.Y();
+        const caret = view.selection[api.caret]();
         if (!caret) return false;
         const ed = new NoteEditor(view, caret, event);
         const search = view.editorPanel;
@@ -967,7 +995,7 @@ class EditingSession {
         }
         if (!ed) {
             // References and non-text rows can be browsed but not edited as text.
-            const caret = view.selection.Y();
+            const caret = view.selection[api.caret]();
             if (mode === 'NORMAL' && (NoteEditor.onLink(caret) || (caret && !caret.list_item[api.hasText]() && key !== 'i'))) {
                 return this.browse(view, key, e);
             }
@@ -1155,7 +1183,7 @@ class EditingSession {
             case 'mark-whole-buffer': {
                 const items = ed.item.parent_container.getItems();
                 const first = items.find(NoteEditor.writable), last = items.findLast(NoteEditor.writable);
-                if (first && last) ed.select(first.P(0), last.P(-1));
+                if (first && last) ed.select(first[api.position](0), last[api.position](-1));
                 return;
             }
             case 'org-agenda': case 'org-todo-list':
@@ -1406,7 +1434,7 @@ class EditingSession {
 // differ by platform and can be changed in the user's keyboard settings.
 function desktopAction(name, event) {
     for (let component = globalThis.g_focusedComponent; component; component = component.parent) {
-        if (component.onAction(name, event) || component[api.stopsActions]?.()) return;
+        if (component.onAction(name, event) || component.isEmbeddedOperationWindow?.() === false) return;
     }
 }
 
@@ -1451,7 +1479,7 @@ function jumpTargets(view, kind, query = '') {
     const targets = [];
     if (!editorFocused(view) || (kind === 'char' && !query)) return targets;
     const scroll = view.$scroll_container;
-    const items = view.selection.Y()?.list_item?.parent_container?.getItems();
+    const items = view.selection[api.caret]()?.list_item?.parent_container?.getItems();
     if (!scroll?.isConnected || !items?.length) return targets;
     const viewport = scroll.getBoundingClientRect();
     const visibility = { visibilityProperty: true, opacityProperty: true, contentVisibilityAuto: true };
@@ -1470,7 +1498,7 @@ function jumpTargets(view, kind, query = '') {
         }
         let rect;
         for (let i = col; i === col || i < end; i++) {
-            const position = item.P(i);
+            const position = item[api.position](i);
             const node = position.linespan?.$node;
             if (!node || !item.$line.contains(node) || !node.checkVisibility(visibility)) return;
             let box = position.getBoundingClientRect();
@@ -1630,7 +1658,7 @@ class EditorJump extends Jump {
         // the next paint. A running panel transform also changes all rectangles.
         const animations = document.body.getAnimations().filter(a => a.playState === 'running' &&
             Number.isFinite(a.effect?.getComputedTiming().endTime));
-        if (animations.length || (!painted && !ed.view.selection.Y()?.linespan?.$node?.isConnected)) {
+        if (animations.length || (!painted && !ed.view.selection[api.caret]()?.linespan?.$node?.isConnected)) {
             this.plugin.pending('Avy');
             const repaint = () => {
                 if (this.plugin.jump !== this) return;
@@ -1645,7 +1673,7 @@ class EditorJump extends Jump {
         }
         let targets = jumpTargets(ed.view, this.kind, this.query);
         if (this.direction || (this.kind === 'char' && this.length === 1)) {
-            const origin = ed.view.selection.Y()?.getBoundingClientRect();
+            const origin = ed.view.selection[api.caret]()?.getBoundingClientRect();
             if (!origin) return this.close();
             const distance = target => {
                 const dy = target.rect.top - origin.top;
@@ -2606,25 +2634,116 @@ const emacsMotions = {
     ArrowLeft: 'Left', ArrowRight: 'Right', ArrowUp: 'Up', ArrowDown: 'Down', Home: 'Home', End: 'End',
 };
 
-// The desktop and web clients can update independently. Select a whole set
-// of minified keys: a name can survive a rebuild with a different meaning.
-const api = typeof globalThis.g_virtual_input?.lt === 'function' && typeof globalThis.g_virtual_input.dh === 'function' ? {
-    run: 'Es', fold: 'ci', menu: 'Ze', focus: 'de', blur: '$t', paint: 'He', paste: 'lo',
-    first: 'Ke', last: 'jn', focusFirst: 'vn', focusLast: 'Ps', stopsActions: 'mr',
-    writable: 'xt', canEdit: 'nr', range: 'we', invalid: 'Rm', singleLine: 'Io',
-    selectedText: 'So', fragment: 'Bd', items: 'ct', remove: 'At',
-    visible: 'O', block: 'K', hasText: 'Se', editable: 'he', foldable: '_e',
-    previous: 'ae', next: 'Ie', parent: 'me', depth: 're', length: 'ki', grapheme: 'In',
-    itemMenu: 'Bt', setType: 'Dt', link: 'wd', missing: 'Jt', value: 'mi', source: 'U',
-} : {
-    run: 'Os', fold: 'mi', menu: 'et', focus: 'ue', blur: 'Pt', paint: 'We', paste: '_o',
-    first: 'tt', last: 'Zn', focusFirst: 'En', focusLast: 'Bs', stopsActions: 'Dr',
-    writable: 'Oe', canEdit: 'fr', range: 'ye', invalid: 'Ve', singleLine: 'Dn',
-    selectedText: 'Ro', fragment: 'Ly', items: 'St', remove: 'gt',
-    visible: 'L', block: 'X', hasText: 'xe', editable: 'de', foldable: 'Ce',
-    previous: 'ce', next: 'Ae', parent: 'be', depth: 'ae', length: 'Ii', grapheme: 'On',
-    itemMenu: 'Gt', setType: 'Ci', link: 'iu', missing: 'Qt', value: 'ki', source: 'R',
-};
+// Each renderer loads one editor implementation. Resolve it once, after a
+// real selection exists, without invoking candidate methods or getters.
+let api;
+
+function methodSources(instance) {
+    const sources = Object.create(null);
+    if (!instance) return sources;
+    const descriptors = Object.getOwnPropertyDescriptors(Object.getPrototypeOf(instance));
+    for (const [name, { value, get }] of Object.entries(descriptors)) {
+        const fn = get ?? value;
+        if (name !== 'constructor' && typeof fn === 'function') {
+            sources[name] = Function.prototype.toString.call(fn).replace(/\s+/g, '');
+        }
+    }
+    return sources;
+}
+
+function detectEditor(view) {
+    const range = view.selection?._range;
+    const position = range?.first_pos;
+    return resolveEditor({
+        view: methodSources(view),
+        action: methodSources(view.action_handler),
+        container: methodSources(view.container),
+        selection: methodSources(view.selection),
+        range: methodSources(range),
+        position: methodSources(position),
+        item: methodSources(position?.list_item),
+    });
+}
+
+function resolveEditor(sources) {
+    const keys = Object.create(null);
+    // Minified names get reused for unrelated operations. Match the method's
+    // domain terms and the calls it makes, never its spelling or table order.
+    function bind(owner, patterns) {
+        const methods = sources[owner];
+        const entries = Object.entries(methods);
+        for (const [role, pattern] of Object.entries(patterns)) {
+            for (const [name, source] of entries) {
+                const match = pattern.exec(source);
+                if (!match) continue;
+                if (keys[role]) throw new Error(`Ambiguous ${owner}.${role}`);
+                keys[role] = name;
+                // Named captures identify delegated operations on the same prototype.
+                if (match.groups) {
+                    for (const [callee, key] of Object.entries(match.groups)) {
+                        if (!methods[key]) throw new Error(`Missing ${owner}.${callee}`);
+                        keys[callee] = key;
+                    }
+                }
+            }
+            if (!keys[role]) throw new Error(`Missing ${owner}.${role}`);
+        }
+    }
+
+    bind('action', {
+        run: /\.startsWith\("nav\."\).*\.undoHandler\.storeRedoCaret\(\).*\.call\([\w$]+\.action_handler\)/,
+        fold: /this\.sel\..*\.isCollapsed\(\).*=="item".*=="toggle".*=="fold".*=="unfold"/,
+    });
+    bind('view', {
+        focus: /lastFocusedListView=this.*classList\.add\("listview-focus"\)/,
+        blur: /this\.hasFocus\(\).*classList\.remove\("listview-focus"\)/,
+        focusFirst: /=this\.(?<first>[\w$]+)\(\);returnthis\.selection\..*\(0\)\),!0}/,
+        focusLast: /=this\.(?<last>[\w$]+)\(\);returnthis\.selection\..*\(-1\)\),!0}/,
+        menu: /\.instance\.autocomplete;return.*\.isDestroyed\(\).*\.dropdown\?/,
+        paste: /\.preventDefault\(\).*this\.selection\.isCollapsed\(\).*\.fromClipboardJSON\(.*\.thymerJson\)/,
+        redraw: /minimal_redraw_callback_id=requestAnimationFrame\(this\.(?<draw>[\w$]+)\.bind\(this\)\)/,
+    });
+    bind('view', {
+        paint: new RegExp(`this\\.isDestroyed\\(\\)\\|\\|\\(this\\.[\\w$]+\\(\\),this\\.${RegExp.escape(keys.draw)}\\(\\)\\)`),
+    });
+    bind('container', {
+        writable: /return!\(this\.isDisabled\(\)\|\|this\.readonly.*this\.container_state\.is_trashed\)/,
+    });
+    bind('selection', {
+        caret: /returnthis\._caret\.[\w$]+\(\)}/,
+        canEdit: /return!\(this\.listview\..*&&\(!this\._range\..*\|\|this\._range\./,
+        validRange: /returnthis\._range\.[\w$]+\(\)\|\|this\._range\.first_pos\.nudgeFromDeletedOrHidden\(\)/,
+    });
+    bind('range', {
+        invalid: /return!!\(this\.first_pos\..*this\.first_pos!=this\.last_pos.*this\.last_pos\./,
+        selectedText: /returnthis\.(?<singleLine>[\w$]+)\(\)\?this\.first_pos\.list_item\.[\w$]+\(this\.first_pos\..*this\.last_pos\./,
+        items: /^\*[\w$]+\(\).*this\.first_pos\.list_item.*this\.last_pos\.list_item.*yield/,
+        fragment: /\{returnthis\.[\w$]+\(this\.[\w$]+\(\)\)}$|if\(this\.isCollapsed\(\)\)returnnew[\w$]+\(\[\]\).*\.text_segments/,
+        remove: /!this\.hasValidEndpoints\(\).*"expireddeletionrange"|\.isCollapsed\(\)\)returnnull;.*\?\.first_pos\.linespan.*\.entries\(\)/,
+    });
+    bind('selection', { range: new RegExp(`returnthis\\.${RegExp.escape(keys.validRange)}\\(\\)\\.[\\w$]+\\(\\)}`) });
+    bind('position', {
+        column: /this\.lr=="B".*this\.lr=="E".*returnthis\.linespan\.start_column\+this\.grapheme_offset/,
+        link: /\["ref","link","linkobj"\]\.includes\(.*this\.linespan/,
+    });
+    bind('item', {
+        previous: /^get.*this\.state\.is_deleted.*this\.state\.type=="document".*this\.parent_in_block/,
+        next: /^get.*!this\.(?<block>[\w$]+)\(\)&&this\.firstChild\(\).*\.nextSibling\(\)/,
+        parent: /this\.parent_in_block\|\|this\.parent_block}/,
+        depth: /returnthis\.[\w$]+\(\)\?-1:0;.*this\.state\.overindent.*this\.parent_in_block/,
+        visible: /this\.is_hidden\?!1:this\.isRenderableOrHidden\(\)/,
+        editable: /this\.parent_container\..*this\.listview\.options\.disableTextEditing.*this\.isRef\(\)/,
+        protected: /this\.state\.is_virtual\|\|this\.[\w$]+\(\)}/,
+        foldable: /this\.parent_block\?\..*\?!1:!this\.[\w$]+\(\)&&this\.state\./,
+        length: /if\(this\.(?<hasText>[\w$]+)\(\)&&!this\.[\w$]+\(\)\).*this\.linespans\.at\(-1\).*\.start_column\+.*\.grapheme_length/,
+        grapheme: /ofthis\.linespans\).*\.grapheme_length\)return.*:null;.*\.grapheme_length}returnnull/,
+        position: /=="B"\|\|[\w$]+=="E".*this\.linespans.*\.grapheme_length/,
+        wholeLine: /return[\w$]+\.[\w$]+\(this,this,[\w$]+\)}/,
+        itemMenu: /\.closeItemActionsOrDropActionsDropdown\(\).*\.openItemActionsDropdown\(/,
+        setType: /\.is_deleted\|\|[\w$]+\.type==.*this\.listview\.[\w$]+\(.*"set_type"/,
+    });
+    return keys;
+}
 
 function editorFocused(view) {
     const input = globalThis.g_virtual_input;
@@ -2642,6 +2761,7 @@ class NoteEditor {
         const view = detached ?? input?.view;
         if (!view || !input || input.is_composing || input.edit_context) return null;
         if (!detached && (!editorFocused(view) || input.$textarea !== event.composedPath()[0])) return null;
+        if (!plugin.prepareEditor(view)) return null;
         if (view[api.menu]()?.dropdown || view.editorPanel?.searchResultDropdown ||
             document.body.classList.contains('is-cmdpal-open') ||
             document.querySelector('.modal-dialog:not(.hidden), .cmdpal--inline.active:not(.hidden)')) return null;
@@ -2652,7 +2772,7 @@ class NoteEditor {
         // Help pages use a synthetic universe without a workspace.
         if (type !== 'static_text_panel' && view.universe?.workspaceGuid !== plugin.workspaceGuid) return null;
         if (detached) {
-            if (!view.selection.Y()) return null;
+            if (!view.selection[api.caret]()) return null;
             view[api.focus]();
             if (!editorFocused(view)) return null;
         }
@@ -2660,7 +2780,7 @@ class NoteEditor {
     }
 
     static atCaret(view, event, allowReference = false) {
-        const caret = view.selection.Y?.();
+        const caret = view.selection[api.caret]();
         if (!caret || !view.selection[api.canEdit]() || !this.writableLine(caret.list_item)) return null;
         if (caret.list_item.isRef() ? !allowReference : !caret.linespan) return null;
         return new NoteEditor(view, caret, event);
@@ -2674,7 +2794,7 @@ class NoteEditor {
     }
 
     static followLink(view, repeat) {
-        const caret = view.selection.Y();
+        const caret = view.selection[api.caret]();
         if (!caret) return false;
         // A nearby reference can belong to the preceding character. Prefer
         // the span selected by the motion at a shared edge.
@@ -2690,10 +2810,10 @@ class NoteEditor {
         }
         const item = caret.list_item;
         if (type !== 'ref' && !item.isRef()) return false;
-        if (repeat || (type === 'ref' ? span : item)[api.missing]()) return true;
-        const target = type === 'ref' ? span[api.value]() : item[api.source]().guid;
-        const guid = typeof target === 'string' ? target : target.guid;
-        view.editorPanel._().openItemWithHighlight(guid, false, target.viewId);
+        if (repeat) return true;
+        const target = type === 'ref' ? span.text_segments[span.segment_index + 1] : item.state.itemref?.guid;
+        const guid = typeof target === 'string' ? target : target?.guid;
+        if (guid) view.editorPanel._().openItemWithHighlight(guid, false, target.viewId);
         return true;
     }
 
@@ -2716,7 +2836,7 @@ class NoteEditor {
     }
 
     static writableLine(item) {
-        return item?.[api.visible]() && !item.ft() && !item.table_helper &&
+        return item?.[api.visible]() && !item[api.protected]() && !item.table_helper &&
             (item.isRef() ? !!item.state.props.itemref : item[api.editable]());
     }
 
@@ -2728,7 +2848,7 @@ class NoteEditor {
         this.view = view;
         this.event = event;
         this.item = caret.list_item;
-        this.col = caret.W();
+        this.col = caret[api.column]();
         this.length = this.item[api.length]();
     }
 
@@ -2749,7 +2869,7 @@ class NoteEditor {
         const selection = this.view.selection;
         const title = selection[api.range]()[api.selectedText]()?.trim();
         if (!title) return false;
-        this.item[api.itemMenu]('new_in_collection', selection.Y(), { newItemTitle: title, forceOwnInput: true });
+        this.item[api.itemMenu]('new_in_collection', selection[api.caret](), { newItemTitle: title, forceOwnInput: true });
         return true;
     }
 
@@ -2784,11 +2904,11 @@ class NoteEditor {
         const closed = NoteEditor.foldedBlock(target);
         this.view.action_handler[api.fold](target, operation, scope);
         if (closed && !target.is_folded) this.goItem(target.firstChild());
-        this.view.te();
+        this.view[api.redraw]();
     }
 
     goItem(item, col = 0) {
-        if (NoteEditor.navigable(item)) this.select(item.P(col));
+        if (NoteEditor.navigable(item)) this.select(item[api.position](col));
     }
 
     outline(key) {
@@ -2823,12 +2943,12 @@ class NoteEditor {
                         this.view.action_handler[api.fold](item, 'fold', 'item');
                     }
                 }
-                this.view.te();
+                this.view[api.redraw]();
                 break;
             }
             case ';': {
                 this.openBelow(false);
-                const item = this.view.selection.Y()?.list_item;
+                const item = this.view.selection[api.caret]()?.list_item;
                 if (item !== this.item && NoteEditor.writable(item) && !item[api.length]()) this.setType(item, 'heading');
                 return false;
             }
@@ -2916,7 +3036,7 @@ class NoteEditor {
         while (word(left - 1)) left--;
         while (word(right)) right++;
         if (left === right) return false;
-        this.select(this.item.P(left), this.item.P(right, 'R'));
+        this.select(this.item[api.position](left), this.item[api.position](right, 'R'));
         return true;
     }
 
@@ -2941,7 +3061,7 @@ class NoteEditor {
         end = Math.max(end, start + left.length);
         while (end < this.length && !matches(end, right)) end++;
         if (end === this.length) return;
-        this.select(this.item.P(start), this.item.P(end + right.length, 'R'));
+        this.select(this.item[api.position](start), this.item[api.position](end + right.length, 'R'));
         this.transform('wrap', replacement, left.length, right.length);
     }
 
@@ -2979,11 +3099,11 @@ class NoteEditor {
     }
 
     select(a, b = a) { this.view.setSelectionRange(a, b); }
-    goto(col) { this.select(this.item.P(Math.min(this.length, Math.max(0, col)))); }
+    goto(col) { this.select(this.item[api.position](Math.min(this.length, Math.max(0, col)))); }
     collapse() { this.goto(this.col); }
     span(start, end) {
         const left = Math.max(0, this.col + start), right = Math.min(this.length, this.col + end);
-        if (left < right) this.select(this.item.P(left), this.item.P(right, 'R'));
+        if (left < right) this.select(this.item[api.position](left), this.item[api.position](right, 'R'));
     }
     buffer(bottom, number, extend = false) {
         // Native docStart/docEnd stop at the current line or section on the first press.
@@ -2999,7 +3119,7 @@ class NoteEditor {
             bottom = false;
         } else target = bottom ? items.findLast(visible) : items.find(visible);
         if (!target) return;
-        const end = target.P(bottom ? -1 : 0);
+        const end = target[api.position](bottom ? -1 : 0);
         if (extend) {
             const range = this.view.selection[api.range]();
             this.select(range.inverted ? range.last_pos : range.first_pos, end);
@@ -3010,8 +3130,8 @@ class NoteEditor {
         if (this.item[api.grapheme](col) !== key) return false;
         // Remove the first typed key within its undo group, not as another edit.
         const Range = this.view.selection[api.range]().constructor;
-        const range = new Range(this.item.P(col), this.item.P(col + 1, 'R'));
-        if (range[api.invalid]() || range.first_pos.W() !== col || range.last_pos.W() !== col + 1) return false;
+        const range = new Range(this.item[api.position](col), this.item[api.position](col + 1, 'R'));
+        if (range[api.invalid]() || range.first_pos[api.column]() !== col || range.last_pos[api.column]() !== col + 1) return false;
         range[api.remove]();
         this.goto(escape ? col - 1 : col);
         this.view.undoHandler.newUndoChunk();
@@ -3039,8 +3159,8 @@ class NoteEditor {
             end = next;
         }
         const a = backward ? end : this.item, b = backward ? this.item : end;
-        if (keepLine) this.select(a.P(0), b.P(-1));
-        else this.select(a.st().first_pos, b.st().last_pos);
+        if (keepLine) this.select(a[api.position](0), b[api.position](-1));
+        else this.select(a[api.wholeLine]().first_pos, b[api.wholeLine]().last_pos);
     }
 
     static embedded(item, col) {
@@ -3117,9 +3237,9 @@ class NoteEditor {
         if (!select) {
             // Crossing a row must work in both directions, including from plain text.
             if (motion === 'w' || motion === 'b' || motion === 'e') return this.moveWord(motion, count);
-            if (motion === '$' && NoteEditor.foldedBlock(this.item)) return this.select(this.item.P(-1));
+            if (motion === '$' && NoteEditor.foldedBlock(this.item)) return this.select(this.item[api.position](-1));
             if ((motion === 'h' || motion === 'l') &&
-                (NoteEditor.foldedBlock(this.item) || NoteEditor.onLink(this.view.selection.Y()) ||
+                (NoteEditor.foldedBlock(this.item) || NoteEditor.onLink(this.view.selection[api.caret]()) ||
                     (motion === 'l' && this.col === this.length))) {
                 return NoteEditor.navigate(this.view, this.event, motion, count);
             }
@@ -3139,10 +3259,10 @@ class NoteEditor {
         // The right edge shares a column with the next glyph. Resume from
         // the object itself so repeated e and counted e visit the same ends.
         if (NoteEditor.foldedBlock(item)) {
-            const atEnd = this.view.selection.Y().lr === 'E';
+            const atEnd = this.view.selection[api.caret]().lr === 'E';
             if ((backward && atEnd) || (motion === 'e' && !atEnd)) count--;
         } else if (motion === 'e') {
-            if (col > 0 && this.view.selection.Y().grapheme_offset && NoteEditor.embedded(item, col - 1)) col--;
+            if (col > 0 && this.view.selection[api.caret]().grapheme_offset && NoteEditor.embedded(item, col - 1)) col--;
             else if (NoteEditor.embedded(item, col)) count--;
         }
         for (let i = 0; i < count; i++) {
@@ -3167,7 +3287,7 @@ class NoteEditor {
                 while (col < item[api.length]() && NoteEditor.kind(item, col) === 'space') col++;
             }
         }
-        if (motion === 'e' && NoteEditor.embedded(item, col)) this.select(item.P(col + 1, 'R'));
+        if (motion === 'e' && NoteEditor.embedded(item, col)) this.select(item[api.position](col + 1, 'R'));
         else this.goItem(item, motion === 'e' && NoteEditor.foldedBlock(item) ? -1 : col);
     }
 
@@ -3175,18 +3295,19 @@ class NoteEditor {
         const a = anchor.item, b = head.item;
         const reverse = a === b ? head.col < anchor.col : head.row < 0;
         if (mode === 'LINE') {
-            this.select(reverse ? a.st().last_pos : a.st().first_pos, reverse ? b.st().first_pos : b.st().last_pos);
+            const first = a[api.wholeLine](), last = b[api.wholeLine]();
+            this.select(reverse ? first.last_pos : first.first_pos, reverse ? last.first_pos : last.last_pos);
         } else {
-            this.select(a.P(Math.min(a[api.length](), anchor.col + Number(reverse))),
-                b.P(Math.min(b[api.length](), head.col + Number(!reverse))));
+            this.select(a[api.position](Math.min(a[api.length](), anchor.col + Number(reverse))),
+                b[api.position](Math.min(b[api.length](), head.col + Number(!reverse))));
         }
         // The forward endpoint is exclusive. Its glyph can have a different
         // width or even be on the following wrapped row.
         const caret = this.view.selection._caret?.$caret;
         if (!caret) return;
         const last = b[api.length]() - 1;
-        const active = !reverse && last >= 0 && b.P(mode === 'LINE' ? last : Math.min(head.col, last));
-        const end = this.view.selection.Y();
+        const active = !reverse && last >= 0 && b[api.position](mode === 'LINE' ? last : Math.min(head.col, last));
+        const end = this.view.selection[api.caret]();
         if (!active?.linespan?.$node?.isConnected || !end?.linespan?.$node?.isConnected) {
             caret.dataset.doomCursor = 'hollow';
             return;
@@ -3220,11 +3341,11 @@ class NoteEditor {
             }
         }
         const clip = { line, thymerJson: JSON.stringify(range[api.fragment]()) };
-        if (op === 'y') this.select(a.list_item.P(a.W()));
+        if (op === 'y') this.select(a.list_item[api.position](a[api.column]()));
         else {
             const next = line && NoteEditor.adjacent(b.list_item, false);
             this.action('editor.deleteLine');
-            if (next && this.focused() && NoteEditor.writable(next)) this.select(next.P(0));
+            if (next && this.focused() && NoteEditor.writable(next)) this.select(next[api.position](0));
         }
         return clip;
     }
